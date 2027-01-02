@@ -12,11 +12,13 @@ use std::{
     collections::HashMap,
     fmt,
     io::{self, Read, Write},
-    net::{TcpStream, ToSocketAddrs},
+    net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs},
     sync::{
-        Arc, Mutex, OnceLock, PoisonError,
+        Arc, Mutex, OnceLock, PoisonError, Weak,
         atomic::{AtomicUsize, Ordering},
+        mpsc,
     },
+    thread,
     time::{Duration, Instant},
 };
 
@@ -28,7 +30,7 @@ use ureq::{
     unversioned::transport::{Buffers, LazyBuffers, NextTimeout, Transport as UreqTransport},
 };
 
-use self::conn::{H2Connection, H2Error, H2Response, TlsIo};
+use self::conn::{ExitCallback, H2Connection, H2Error, H2Response, TlsIo};
 use crate::transport::{Cancellation, Error};
 
 /// `http.version` preference (matches Git's `HTTP/2` / `HTTP/1.1` config values).
@@ -61,7 +63,7 @@ pub(super) struct TlsConfigs {
 
 static PLATFORM_TLS: OnceLock<Result<TlsConfigs, rustls::Error>> = OnceLock::new();
 static H2_CONNECTIONS_OPENED: AtomicUsize = AtomicUsize::new(0);
-static H2_STREAMS_OPENED: AtomicUsize = AtomicUsize::new(0);
+pub(super) static H2_STREAMS_OPENED: AtomicUsize = AtomicUsize::new(0);
 static H1_FALLBACKS: AtomicUsize = AtomicUsize::new(0);
 
 /// Number of HTTP/2 TLS+ALPN connections opened in this process (diagnostic/test counter).
@@ -69,12 +71,12 @@ pub fn http2_connections_opened() -> usize {
     H2_CONNECTIONS_OPENED.load(Ordering::Relaxed)
 }
 
-/// Number of HTTP/2 streams opened in this process (diagnostic/test counter).
+/// Number of HTTP/2 streams actually opened on the wire in this process.
 pub fn http2_streams_opened() -> usize {
     H2_STREAMS_OPENED.load(Ordering::Relaxed)
 }
 
-/// Number of HTTPS ALPN fallbacks to HTTP/1.1 in this process.
+/// Number of HTTPS TLS ALPN negotiations that selected HTTP/1.1 instead of `h2`.
 pub fn http1_alpn_fallbacks() -> usize {
     H1_FALLBACKS.load(Ordering::Relaxed)
 }
@@ -116,24 +118,55 @@ pub(super) fn custom_tls(roots_der: &[Vec<u8>]) -> Result<TlsConfigs, rustls::Er
     Ok(TlsConfigs { h2, h1 })
 }
 
-/// Dial TCP with `connect_timeout` and `TCP_NODELAY`.
-/// Single socket-creation seam so TCP congestion control / quickack compose cleanly.
-pub(super) fn connect_tcp(
-    host: &str,
-    port: u16,
-    connect_timeout: Duration,
-) -> io::Result<TcpStream> {
+/// Resolve host addresses within `deadline` without letting blocking `getaddrinfo`
+/// exceed the configured timeout. Literal IP addresses bypass thread spawning entirely.
+fn resolve_addrs_bounded(host: &str, port: u16, deadline: Instant) -> io::Result<Vec<SocketAddr>> {
     let bare_host = host.trim_start_matches('[').trim_end_matches(']');
-    let addrs: Vec<_> = (bare_host, port).to_socket_addrs()?.collect();
+    if let Ok(ip) = bare_host.parse::<IpAddr>() {
+        return Ok(vec![SocketAddr::new(ip, port)]);
+    }
+    let rem = deadline.saturating_duration_since(Instant::now());
+    if rem.is_zero() {
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "DNS resolution timed out",
+        ));
+    }
+    let owned_host = bare_host.to_owned();
+    let (tx, rx) = mpsc::channel();
+    thread::Builder::new()
+        .name("rgit-dns".into())
+        .spawn(move || {
+            let res = (owned_host.as_str(), port)
+                .to_socket_addrs()
+                .map(|iter| iter.collect::<Vec<_>>());
+            let _ = tx.send(res);
+        })?;
+    match rx.recv_timeout(rem) {
+        Ok(Ok(addrs)) if addrs.is_empty() => Err(io::Error::new(
+            io::ErrorKind::AddrNotAvailable,
+            "host resolved to no addresses",
+        )),
+        Ok(Ok(addrs)) => Ok(addrs),
+        Ok(Err(err)) => Err(err),
+        Err(_) => Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "DNS resolution timed out",
+        )),
+    }
+}
+
+/// Dial TCP across pre-resolved addresses within `deadline` and enable `TCP_NODELAY`.
+/// Single socket-creation seam so TCP congestion control / quickack compose cleanly.
+pub(super) fn connect_tcp_addrs(addrs: &[SocketAddr], deadline: Instant) -> io::Result<TcpStream> {
     if addrs.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::AddrNotAvailable,
             "host resolved to no addresses",
         ));
     }
-    let deadline = Instant::now() + connect_timeout;
     let mut last_err = None;
-    for addr in addrs {
+    for &addr in addrs {
         let rem = deadline.saturating_duration_since(Instant::now());
         if rem.is_zero() {
             return Err(io::Error::new(
@@ -158,23 +191,27 @@ pub(super) enum DialedTls {
     Http11(StreamOwned<ClientConnection, TcpStream>),
 }
 
-pub(super) fn dial_tls(
+pub(super) fn dial_tls_addrs(
     host: &str,
-    port: u16,
+    addrs: &[SocketAddr],
     tls_config: Arc<ClientConfig>,
-    connect_timeout: Duration,
+    deadline: Instant,
 ) -> Result<DialedTls, ureq::Error> {
-    let mut tcp = connect_tcp(host, port, connect_timeout).map_err(ureq::Error::Io)?;
-    tcp.set_read_timeout(Some(connect_timeout))
-        .map_err(ureq::Error::Io)?;
-    tcp.set_write_timeout(Some(connect_timeout))
-        .map_err(ureq::Error::Io)?;
-
+    let mut tcp = connect_tcp_addrs(addrs, deadline).map_err(ureq::Error::Io)?;
     let bare_host = host.trim_start_matches('[').trim_end_matches(']');
     let server_name = ServerName::try_from(bare_host.to_owned())
         .map_err(|_| ureq::Error::Tls("invalid TLS server name"))?;
     let mut tls = ClientConnection::new(tls_config, server_name).map_err(ureq::Error::Rustls)?;
     while tls.is_handshaking() {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return Err(ureq::Error::Io(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "TLS handshake timed out",
+            )));
+        }
+        tcp.set_read_timeout(Some(rem)).map_err(ureq::Error::Io)?;
+        tcp.set_write_timeout(Some(rem)).map_err(ureq::Error::Io)?;
         tls.complete_io(&mut tcp).map_err(ureq::Error::Io)?;
     }
     if tls.alpn_protocol() == Some(b"h2") {
@@ -182,6 +219,16 @@ pub(super) fn dial_tls(
     } else {
         Ok(DialedTls::Http11(StreamOwned::new(tls, tcp)))
     }
+}
+
+pub(super) fn dial_tls(
+    host: &str,
+    port: u16,
+    tls_config: Arc<ClientConfig>,
+    deadline: Instant,
+) -> Result<DialedTls, ureq::Error> {
+    let addrs = resolve_addrs_bounded(host, port, deadline).map_err(ureq::Error::Io)?;
+    dial_tls_addrs(host, &addrs, tls_config, deadline)
 }
 
 /// Wraps an already-handshaken `rustls::StreamOwned<ClientConnection, TcpStream>`
@@ -202,11 +249,30 @@ impl PreconnectedTlsTransport {
         }
     }
 
-    fn apply_timeout(&self, timeout: NextTimeout) {
-        let dur = (!timeout.after.is_not_happening() && !timeout.after.is_zero())
-            .then_some(*timeout.after);
-        let _ = self.stream.get_ref().set_read_timeout(dur);
-        let _ = self.stream.get_ref().set_write_timeout(dur);
+    fn apply_write_timeout(&self, timeout: NextTimeout) -> Result<NextTimeout, ureq::Error> {
+        let t = timeout.for_write();
+        if t.after.is_zero() {
+            return Err(ureq::Error::Timeout(t.reason));
+        }
+        let dur = (!t.after.is_not_happening()).then_some(*t.after);
+        self.stream
+            .get_ref()
+            .set_write_timeout(dur)
+            .map_err(ureq::Error::Io)?;
+        Ok(t)
+    }
+
+    fn apply_read_timeout(&self, timeout: NextTimeout) -> Result<NextTimeout, ureq::Error> {
+        let t = timeout.for_read();
+        if t.after.is_zero() {
+            return Err(ureq::Error::Timeout(t.reason));
+        }
+        let dur = (!t.after.is_not_happening()).then_some(*t.after);
+        self.stream
+            .get_ref()
+            .set_read_timeout(dur)
+            .map_err(ureq::Error::Io)?;
+        Ok(t)
     }
 }
 
@@ -216,21 +282,55 @@ impl fmt::Debug for PreconnectedTlsTransport {
     }
 }
 
+/// Nonblocking TCP liveness probe matching `ureq`'s pooled socket check: an idle
+/// keep-alive connection must return `WouldBlock` on `peek`; EOF (`Ok(0)`), unexpected
+/// bytes (`Ok(>0)` such as a TLS `close_notify` alert), or socket errors mark it closed.
+fn probe_tcp_open(tcp: &TcpStream) -> bool {
+    if tcp.set_nonblocking(true).is_err() {
+        return false;
+    }
+    let mut byte = [0u8; 1];
+    let alive = matches!(
+        tcp.peek(&mut byte),
+        Err(err) if err.kind() == io::ErrorKind::WouldBlock
+    );
+    if tcp.set_nonblocking(false).is_err() {
+        return false;
+    }
+    alive
+}
+
 impl UreqTransport for PreconnectedTlsTransport {
     fn buffers(&mut self) -> &mut dyn Buffers {
         &mut self.buffers
     }
 
     fn transmit_output(&mut self, amount: usize, timeout: NextTimeout) -> Result<(), ureq::Error> {
-        self.apply_timeout(timeout);
+        let t = self.apply_write_timeout(timeout)?;
         let output = &self.buffers.output()[..amount];
-        self.stream.write_all(output).map_err(ureq::Error::Io)?;
-        self.stream.flush().map_err(ureq::Error::Io)?;
+        let map_err = |err: io::Error| {
+            if matches!(
+                err.kind(),
+                io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+            ) {
+                ureq::Error::Timeout(t.reason)
+            } else {
+                ureq::Error::Io(err)
+            }
+        };
+        if let Err(err) = self.stream.write_all(output) {
+            self.open = false;
+            return Err(map_err(err));
+        }
+        if let Err(err) = self.stream.flush() {
+            self.open = false;
+            return Err(map_err(err));
+        }
         Ok(())
     }
 
     fn await_input(&mut self, timeout: NextTimeout) -> Result<bool, ureq::Error> {
-        self.apply_timeout(timeout);
+        let t = self.apply_read_timeout(timeout)?;
         let input = self.buffers.input_append_buf();
         match self.stream.read(input) {
             Ok(0) => {
@@ -241,6 +341,15 @@ impl UreqTransport for PreconnectedTlsTransport {
                 self.buffers.input_appended(n);
                 Ok(true)
             }
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                ) =>
+            {
+                self.open = false;
+                Err(ureq::Error::Timeout(t.reason))
+            }
             Err(err) => {
                 self.open = false;
                 Err(ureq::Error::Io(err))
@@ -249,7 +358,14 @@ impl UreqTransport for PreconnectedTlsTransport {
     }
 
     fn is_open(&mut self) -> bool {
-        self.open
+        if !self.open {
+            return false;
+        }
+        if !probe_tcp_open(self.stream.get_ref()) {
+            self.open = false;
+            return false;
+        }
+        true
     }
 
     fn is_tls(&self) -> bool {
@@ -261,11 +377,9 @@ type OriginKey = (String, u16);
 type DialLockMap = HashMap<OriginKey, Arc<Mutex<()>>>;
 
 /// Origin-keyed HTTP/2 connection pool + negative ALPN cache for HTTP/1.1-only peers,
-/// with per-origin single-flight dialing so parallel workers (e.g. bundle-uri range fetches)
-/// coalesce onto a single TLS handshake.
-#[derive(Default)]
+/// with per-origin single-flight dialing and automatic cross-origin reclamation.
 pub(super) struct H2Pool {
-    entries: Mutex<HashMap<OriginKey, PoolEntry>>,
+    entries: Arc<Mutex<HashMap<OriginKey, PoolEntry>>>,
     dial_locks: Mutex<DialLockMap>,
 }
 
@@ -284,7 +398,20 @@ pub(super) enum PoolOutcome {
 
 impl H2Pool {
     pub(super) fn new() -> Self {
-        Self::default()
+        Self {
+            entries: Arc::new(Mutex::new(HashMap::new())),
+            dial_locks: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn prune_entries(map: &mut HashMap<OriginKey, PoolEntry>) {
+        map.retain(|_, entry| match entry {
+            PoolEntry::H1Only(since) => since.elapsed() < H1_CACHE_TTL,
+            PoolEntry::H2(conns) => {
+                conns.retain(|c| c.is_usable());
+                !conns.is_empty()
+            }
+        });
     }
 
     fn dial_lock(&self, key: &OriginKey) -> Arc<Mutex<()>> {
@@ -302,8 +429,15 @@ impl H2Pool {
         )
     }
 
-    fn take_h2_conn(&self, key: &(String, u16)) -> Option<Result<Arc<H2Connection>, ()>> {
+    fn take_h2_conn(
+        &self,
+        key: &OriginKey,
+        exclude: Option<&Arc<H2Connection>>,
+    ) -> Option<Result<Arc<H2Connection>, ()>> {
         let mut map = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        if map.len() > 16 {
+            Self::prune_entries(&mut map);
+        }
         match map.get_mut(key) {
             Some(PoolEntry::H1Only(since)) => {
                 if since.elapsed() < H1_CACHE_TTL {
@@ -315,14 +449,22 @@ impl H2Pool {
             }
             Some(PoolEntry::H2(conns)) => {
                 conns.retain(|c| c.is_usable());
-                conns.first().cloned().map(Ok)
+                let found = conns
+                    .iter()
+                    .find(|c| exclude.is_none_or(|bad| !Arc::ptr_eq(c, bad)))
+                    .cloned();
+                if conns.is_empty() {
+                    map.remove(key);
+                }
+                found.map(Ok)
             }
             None => None,
         }
     }
 
-    fn store_h2_conn(&self, key: (String, u16), conn: Arc<H2Connection>) {
+    fn store_h2_conn(&self, key: OriginKey, conn: Arc<H2Connection>) {
         let mut map = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        Self::prune_entries(&mut map);
         match map.get_mut(&key) {
             Some(PoolEntry::H2(conns)) => {
                 conns.retain(|c| c.is_usable());
@@ -334,17 +476,39 @@ impl H2Pool {
         }
     }
 
-    fn evict_conn(&self, key: &(String, u16), bad: &Arc<H2Connection>) {
+    fn evict_conn(&self, key: &OriginKey, bad: &Arc<H2Connection>) {
         let mut map = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(PoolEntry::H2(conns)) = map.get_mut(key) {
             conns.retain(|c| !Arc::ptr_eq(c, bad) && c.is_usable());
+            if conns.is_empty() {
+                map.remove(key);
+            }
         }
     }
 
-    fn mark_h1_only(&self, key: (String, u16)) {
-        H1_FALLBACKS.fetch_add(1, Ordering::Relaxed);
+    fn mark_h1_only(&self, key: OriginKey, from_alpn: bool) {
+        if from_alpn {
+            H1_FALLBACKS.fetch_add(1, Ordering::Relaxed);
+        }
         let mut map = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        Self::prune_entries(&mut map);
         map.insert(key, PoolEntry::H1Only(Instant::now()));
+    }
+
+    fn exit_reclaim_callback(&self, key: OriginKey) -> ExitCallback {
+        let weak_entries: Weak<Mutex<HashMap<OriginKey, PoolEntry>>> =
+            Arc::downgrade(&self.entries);
+        Arc::new(move || {
+            if let Some(entries) = weak_entries.upgrade() {
+                let mut map = entries.lock().unwrap_or_else(PoisonError::into_inner);
+                if let Some(PoolEntry::H2(conns)) = map.get_mut(&key) {
+                    conns.retain(|c| c.is_usable());
+                    if conns.is_empty() {
+                        map.remove(&key);
+                    }
+                }
+            }
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -353,13 +517,14 @@ impl H2Pool {
         method: &str,
         uri: &Uri,
         headers: &HeaderMap,
-        body: Option<&[u8]>,
+        body: Option<Arc<Vec<u8>>>,
+        idempotent: bool,
         user_agent: &str,
         tls_config: impl Fn() -> Result<Arc<ClientConfig>, rustls::Error>,
         cancel: &Cancellation,
         connect_timeout: Duration,
         read_timeout: Duration,
-        global_timeout: Duration,
+        global_deadline: Instant,
     ) -> Result<PoolOutcome, Error> {
         let authority = uri
             .authority()
@@ -373,17 +538,20 @@ impl H2Pool {
             format!("{host}:{port}")
         };
         let path = uri.path_and_query().map_or("/", |pq| pq.as_str());
+        let mut failed_conn: Option<Arc<H2Connection>> = None;
 
         for attempt in 0..2 {
             cancel.check()?;
-            let existing = if attempt == 0 {
-                match self.take_h2_conn(&key) {
-                    Some(Err(())) => return Ok(PoolOutcome::FallbackHttp11(None)),
-                    Some(Ok(conn)) => Some(conn),
-                    None => None,
-                }
-            } else {
-                None
+            if Instant::now() >= global_deadline {
+                return Err(Error::Http(Box::new(ureq::Error::Io(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "HTTP/2 global timeout exceeded",
+                )))));
+            }
+            let existing = match self.take_h2_conn(&key, failed_conn.as_ref()) {
+                Some(Err(())) => return Ok(PoolOutcome::FallbackHttp11(None)),
+                Some(Ok(conn)) => Some(conn),
+                None => None,
             };
 
             let conn = if let Some(conn) = existing {
@@ -392,74 +560,73 @@ impl H2Pool {
                 let lock = self.dial_lock(&key);
                 let _dial_guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
                 cancel.check()?;
-                // Re-check after acquiring the per-origin dial lock so concurrent workers
-                // share the single TLS handshake opened by the leader.
-                if attempt == 0 {
-                    match self.take_h2_conn(&key) {
-                        Some(Err(())) => return Ok(PoolOutcome::FallbackHttp11(None)),
-                        Some(Ok(conn)) => conn,
-                        None => {
-                            let cfg = tls_config()
-                                .map_err(|e| Error::Http(Box::new(ureq::Error::Rustls(e))))?;
-                            match dial_tls(&host, port, cfg, connect_timeout)? {
-                                DialedTls::H2(tcp, tls) => {
-                                    let io = TlsIo::new(tcp, tls)?;
-                                    let conn = H2Connection::start(io);
-                                    H2_CONNECTIONS_OPENED.fetch_add(1, Ordering::Relaxed);
-                                    self.store_h2_conn(key.clone(), Arc::clone(&conn));
-                                    conn
-                                }
-                                DialedTls::Http11(stream) => {
-                                    self.mark_h1_only(key);
-                                    return Ok(PoolOutcome::FallbackHttp11(Some(Box::new(stream))));
-                                }
+                // Re-check under the dial lock on BOTH attempts so concurrent workers
+                // retrying after a shared GOAWAY coalesce onto a single replacement handshake.
+                match self.take_h2_conn(&key, failed_conn.as_ref()) {
+                    Some(Err(())) => return Ok(PoolOutcome::FallbackHttp11(None)),
+                    Some(Ok(conn)) => conn,
+                    None => {
+                        let cfg = tls_config()
+                            .map_err(|e| Error::Http(Box::new(ureq::Error::Rustls(e))))?;
+                        let dial_deadline = Instant::now()
+                            .checked_add(connect_timeout)
+                            .unwrap_or(global_deadline)
+                            .min(global_deadline);
+                        match dial_tls(&host, port, cfg, dial_deadline)? {
+                            DialedTls::H2(tcp, tls) => {
+                                let io = TlsIo::new(tcp, tls)?;
+                                let on_exit = self.exit_reclaim_callback(key.clone());
+                                let conn = H2Connection::start(io, Some(on_exit))?;
+                                H2_CONNECTIONS_OPENED.fetch_add(1, Ordering::Relaxed);
+                                self.store_h2_conn(key.clone(), Arc::clone(&conn));
+                                conn
                             }
-                        }
-                    }
-                } else {
-                    let cfg =
-                        tls_config().map_err(|e| Error::Http(Box::new(ureq::Error::Rustls(e))))?;
-                    match dial_tls(&host, port, cfg, connect_timeout)? {
-                        DialedTls::H2(tcp, tls) => {
-                            let io = TlsIo::new(tcp, tls)?;
-                            let conn = H2Connection::start(io);
-                            H2_CONNECTIONS_OPENED.fetch_add(1, Ordering::Relaxed);
-                            self.store_h2_conn(key.clone(), Arc::clone(&conn));
-                            conn
-                        }
-                        DialedTls::Http11(stream) => {
-                            self.mark_h1_only(key);
-                            return Ok(PoolOutcome::FallbackHttp11(Some(Box::new(stream))));
+                            DialedTls::Http11(stream) => {
+                                self.mark_h1_only(key, true);
+                                return Ok(PoolOutcome::FallbackHttp11(Some(Box::new(stream))));
+                            }
                         }
                     }
                 }
             };
 
-            H2_STREAMS_OPENED.fetch_add(1, Ordering::Relaxed);
             match conn.request(
                 method,
                 "https",
                 &authority_header,
                 path,
                 headers,
-                body.map(<[u8]>::to_vec),
+                body.clone(),
                 user_agent,
                 cancel,
                 read_timeout,
-                global_timeout,
+                global_deadline,
             ) {
                 Ok(resp) => return Ok(PoolOutcome::H2(resp)),
-                Err(H2Error::Retryable(_)) if attempt == 0 => {
+                Err(H2Error::Unprocessed(_)) if attempt == 0 => {
                     self.evict_conn(&key, &conn);
+                    failed_conn = Some(conn);
                     continue;
+                }
+                Err(H2Error::AmbiguousDisconnect(_)) if attempt == 0 && idempotent => {
+                    self.evict_conn(&key, &conn);
+                    failed_conn = Some(conn);
+                    continue;
+                }
+                Err(H2Error::AmbiguousDisconnect(msg)) => {
+                    self.evict_conn(&key, &conn);
+                    return Err(Error::Http(Box::new(ureq::Error::Io(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        msg,
+                    )))));
                 }
                 Err(H2Error::Http11Required) => {
                     self.evict_conn(&key, &conn);
-                    self.mark_h1_only(key);
+                    self.mark_h1_only(key, false);
                     return Ok(PoolOutcome::FallbackHttp11(None));
                 }
                 Err(H2Error::Cancelled) => return Err(Error::Cancelled),
-                Err(H2Error::Protocol(msg) | H2Error::Retryable(msg)) => {
+                Err(H2Error::Protocol(msg) | H2Error::Unprocessed(msg)) => {
                     self.evict_conn(&key, &conn);
                     return Err(Error::Protocol(msg));
                 }

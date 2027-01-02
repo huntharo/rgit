@@ -720,6 +720,7 @@ impl Workers<'_> {
             &target.url,
             &req_headers,
             None,
+            true,
             target.version,
             self.downloads.cancel,
         )?;
@@ -754,6 +755,7 @@ impl Workers<'_> {
             &target.url,
             &req_headers,
             None,
+            true,
             target.version,
             self.downloads.cancel,
         )?;
@@ -804,6 +806,7 @@ impl Workers<'_> {
             &target.url,
             &req_headers,
             None,
+            true,
             target.version,
             self.downloads.cancel,
         )?;

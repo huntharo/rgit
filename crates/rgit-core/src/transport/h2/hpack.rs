@@ -502,6 +502,11 @@ fn decode_string(src: &[u8], pos: &mut usize, limit: usize) -> Result<Vec<u8>, H
     }
 }
 
+/// Encode an RFC 7541 §6.3 Dynamic Table Size Update instruction (`001xxxxx`).
+pub(super) fn encode_table_size_update(out: &mut Vec<u8>, new_size: usize) {
+    encode_int(out, 0x20, 5, new_size);
+}
+
 fn encode_string(out: &mut Vec<u8>, bytes: &[u8]) {
     encode_int(out, 0x00, 7, bytes.len());
     out.extend_from_slice(bytes);
@@ -606,6 +611,17 @@ pub(super) struct Decoder {
     current_size: usize,
     max_size: usize,
     hard_max_size: usize,
+    #[cfg(test)]
+    pub(super) stats: DecoderStats,
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct DecoderStats {
+    pub(super) table_inserts: usize,
+    pub(super) table_evictions: usize,
+    pub(super) lookups: usize,
+    pub(super) peak_table_bytes: usize,
 }
 
 impl Decoder {
@@ -615,6 +631,8 @@ impl Decoder {
             current_size: 0,
             max_size: hard_max_size,
             hard_max_size,
+            #[cfg(test)]
+            stats: DecoderStats::default(),
         }
     }
 
@@ -629,12 +647,20 @@ impl Decoder {
                 break;
             };
             self.current_size = self.current_size.saturating_sub(Self::entry_size(&k, &v));
+            #[cfg(test)]
+            {
+                self.stats.table_evictions += 1;
+            }
         }
     }
 
     fn insert(&mut self, name: Vec<u8>, value: Vec<u8>) {
         let size = Self::entry_size(&name, &value);
         if size > self.max_size {
+            #[cfg(test)]
+            {
+                self.stats.table_evictions += self.table.len();
+            }
             self.table.clear();
             self.current_size = 0;
             return;
@@ -642,9 +668,18 @@ impl Decoder {
         self.evict_to(self.max_size - size);
         self.current_size += size;
         self.table.push_front((name, value));
+        #[cfg(test)]
+        {
+            self.stats.table_inserts += 1;
+            self.stats.peak_table_bytes = self.stats.peak_table_bytes.max(self.current_size);
+        }
     }
 
-    fn get(&self, index: usize) -> Result<(&[u8], &[u8]), HpackError> {
+    fn get(&mut self, index: usize) -> Result<(&[u8], &[u8]), HpackError> {
+        #[cfg(test)]
+        {
+            self.stats.lookups += 1;
+        }
         if index == 0 {
             return Err(HpackError::InvalidIndex);
         }
@@ -773,8 +808,13 @@ pub(super) fn validate_response_headers(
         ) {
             return Err(HpackError::InvalidHeaderName);
         }
-        // RFC 9113 §8.2.1: NUL, CR, LF forbidden in field values.
-        if val_bytes.iter().any(|&b| matches!(b, 0 | b'\r' | b'\n')) {
+        // RFC 9113 §8.2.1: NUL, CR, LF, and leading/trailing SP/HTAB are malformed.
+        if val_bytes.iter().any(|&b| matches!(b, 0 | b'\r' | b'\n'))
+            || val_bytes
+                .first()
+                .is_some_and(|&b| matches!(b, b' ' | b'\t'))
+            || val_bytes.last().is_some_and(|&b| matches!(b, b' ' | b'\t'))
+        {
             return Err(HpackError::InvalidHeaderValue);
         }
         let value =
@@ -913,6 +953,7 @@ mod tests {
         let mut auth = HeaderValue::from_static("Bearer secret-token");
         auth.set_sensitive(true);
         headers.insert("authorization", auth);
+        headers.insert("cookie", HeaderValue::from_static("session=abc"));
         let mut extra = HeaderValue::from_static("val");
         extra.set_sensitive(true);
         headers.insert("x-custom", extra);
@@ -927,12 +968,70 @@ mod tests {
             Some(42),
             "rgit/0.1.0",
         );
+
+        // Parse every HPACK field at its exact wire boundary and record its prefix class.
+        let mut pos = 0usize;
+        let mut representations: Vec<(Vec<u8>, u8)> = Vec::new();
+        while pos < encoded.len() {
+            let first = encoded[pos];
+            if (first & 0x80) != 0 {
+                let idx = decode_int(&encoded, &mut pos, 7).unwrap_or(0);
+                let name = STATIC_TABLE[idx - 1].0.as_bytes().to_vec();
+                representations.push((name, 0x80));
+            } else {
+                let class = first & 0xf0;
+                let idx = decode_int(&encoded, &mut pos, 4).unwrap_or(0);
+                let name = if idx == 0 {
+                    decode_string(&encoded, &mut pos, 4096).unwrap_or_default()
+                } else {
+                    STATIC_TABLE[idx - 1].0.as_bytes().to_vec()
+                };
+                let _val = decode_string(&encoded, &mut pos, 4096).unwrap_or_default();
+                representations.push((name, class));
+            }
+        }
+        for protected in [b"authorization".as_slice(), b"cookie", b"x-custom"] {
+            let found = representations
+                .iter()
+                .find(|(name, _)| name.as_slice() == protected);
+            assert_eq!(
+                found.map(|(_, class)| *class),
+                Some(0x10),
+                "expected never-indexed (0x10) for {:?}",
+                String::from_utf8_lossy(protected)
+            );
+        }
+        let non_sensitive = representations
+            .iter()
+            .find(|(name, _)| name.as_slice() == b"git-protocol");
+        assert_eq!(non_sensitive.map(|(_, class)| *class), Some(0x00));
+
         let mut dec = Decoder::new(DEFAULT_HEADER_TABLE_SIZE);
         let decoded = dec.decode_block(&encoded);
         assert!(decoded.is_ok());
-        // Outbound never-indexed headers must never populate the dynamic table.
         assert!(dec.table.is_empty());
-        // Verify never-indexed prefix byte `0x10` appears for authorization (static idx 23 -> 0x1f 0x08).
-        assert!(encoded.windows(2).any(|w| w == [0x1f, 0x08]));
+    }
+
+    #[test]
+    fn response_headers_reject_surrounding_whitespace() {
+        for bad_val in [
+            b" 200".as_slice(),
+            b"ok ",
+            b" ok",
+            b"\tok",
+            b"ok\t",
+            b" ",
+            b"\t",
+        ] {
+            let raw = vec![
+                (b":status".to_vec(), b"200".to_vec()),
+                (b"x-test".to_vec(), bad_val.to_vec()),
+            ];
+            assert_eq!(
+                validate_response_headers(raw, false),
+                Err(HpackError::InvalidHeaderValue),
+                "val={bad_val:?}"
+            );
+        }
     }
 }

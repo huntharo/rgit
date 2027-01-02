@@ -32,6 +32,8 @@ pub(super) const OUR_MAX_FRAME_SIZE: u32 = 65_536;
 const MAX_RAW_HEADER_BLOCK: usize = 64 * 1024;
 const CONN_WINDOW_REFILL_THRESHOLD: u32 = 4 * 1024 * 1024;
 const STREAM_WINDOW_REFILL_THRESHOLD: u32 = 1024 * 1024;
+/// Coalesce small DATA frames up to 32 KiB per queued chunk to prevent per-byte Vec floods.
+const DATA_COALESCE_CAP: usize = 32 * 1024;
 /// Stop opening new streams slightly below 2^31 - 1.
 const MAX_CLIENT_STREAM_ID: u32 = 0x7fff_fff0;
 /// Close idle pooled connections after 30s so background actor threads never linger.
@@ -43,8 +45,12 @@ const MAX_WRITE_BURST: usize = 256 * 1024;
 
 #[derive(Debug)]
 pub(super) enum H2Error {
-    /// Connection closed/refused before the server processed this stream; safe to retry once.
-    Retryable(&'static str),
+    /// Peer provably did not process this stream (REFUSED_STREAM, GOAWAY last_stream_id < sid,
+    /// or closed before HEADERS was written); safe to retry even for non-idempotent POSTs.
+    Unprocessed(&'static str),
+    /// Reused connection disconnected before response headers arrived; safe to retry ONLY for
+    /// idempotent requests (never for receive-pack POST).
+    AmbiguousDisconnect(&'static str),
     /// Server asked us to fall back to HTTP/1.1 (`HTTP_1_1_REQUIRED`).
     Http11Required,
     /// HTTP/2 framing, HPACK, or semantic violation.
@@ -99,6 +105,18 @@ pub(super) trait H2Io: Send + 'static {
     fn close_gracefully(&mut self);
 }
 
+#[cfg(unix)]
+pub(super) fn nonblocking_wake_pipe() -> io::Result<(std::os::fd::OwnedFd, std::os::fd::OwnedFd)> {
+    let (rx, tx) = rustix::pipe::pipe().map_err(io::Error::from)?;
+    for fd in [&rx, &tx] {
+        rustix::io::fcntl_setfd(fd, rustix::io::FdFlags::CLOEXEC).map_err(io::Error::from)?;
+        let flags = rustix::fs::fcntl_getfl(fd).map_err(io::Error::from)?;
+        rustix::fs::fcntl_setfl(fd, flags | rustix::fs::OFlags::NONBLOCK)
+            .map_err(io::Error::from)?;
+    }
+    Ok((rx, tx))
+}
+
 /// Real `TcpStream` + `rustls::ClientConnection` nonblocking transport.
 pub(super) struct TlsIo {
     tcp: TcpStream,
@@ -110,18 +128,6 @@ pub(super) struct TlsIo {
     wake_tx: Arc<std::os::fd::OwnedFd>,
     #[cfg(not(unix))]
     wake_signal: Arc<(Mutex<bool>, Condvar)>,
-}
-
-#[cfg(unix)]
-pub(super) fn nonblocking_wake_pipe() -> io::Result<(std::os::fd::OwnedFd, std::os::fd::OwnedFd)> {
-    let (rx, tx) = rustix::pipe::pipe().map_err(io::Error::from)?;
-    for fd in [&rx, &tx] {
-        rustix::io::fcntl_setfd(fd, rustix::io::FdFlags::CLOEXEC).map_err(io::Error::from)?;
-        let flags = rustix::fs::fcntl_getfl(fd).map_err(io::Error::from)?;
-        rustix::fs::fcntl_setfl(fd, flags | rustix::fs::OFlags::NONBLOCK)
-            .map_err(io::Error::from)?;
-    }
-    Ok((rx, tx))
 }
 
 impl TlsIo {
@@ -256,8 +262,6 @@ impl H2Io for TlsIo {
         }
         #[cfg(not(unix))]
         {
-            // Nonblocking polling on Windows without raw Winsock FFI: sleep briefly on the
-            // wakeup Condvar (instant wake on commands; <=1 ms latency while waiting for WAN RTT).
             let slice = if need_write {
                 timeout.min(Duration::from_millis(1))
             } else {
@@ -306,6 +310,7 @@ struct StreamShared {
     head: Option<ResponseHead>,
     chunks: VecDeque<Vec<u8>>,
     eof: bool,
+    abandoned: bool,
     error: Option<H2Error>,
     stream_id: u32,
 }
@@ -322,6 +327,7 @@ impl StreamHandle {
                 head: None,
                 chunks: VecDeque::new(),
                 eof: false,
+                abandoned: false,
                 error: None,
                 stream_id: 0,
             }),
@@ -338,20 +344,42 @@ impl StreamHandle {
     }
 }
 
+/// Drop guard wrapping an unadmitted `OpenStream` handle so that even if the actor exits
+/// while commands remain in `cmd_rx` or `pending_opens`, waiting callers wake immediately
+/// with `H2Error::Unprocessed`.
+struct PendingOpenHandle(Option<Arc<StreamHandle>>);
+
+impl PendingOpenHandle {
+    fn new(handle: Arc<StreamHandle>) -> Self {
+        Self(Some(handle))
+    }
+
+    fn take(&mut self) -> Option<Arc<StreamHandle>> {
+        self.0.take()
+    }
+}
+
+impl Drop for PendingOpenHandle {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.fail(H2Error::Unprocessed(
+                "HTTP/2 connection closed before opening stream",
+            ));
+        }
+    }
+}
+
+struct PendingOpen {
+    header_block: Vec<u8>,
+    body: Option<Arc<Vec<u8>>>,
+    is_head: bool,
+    handle: PendingOpenHandle,
+}
+
 enum Command {
-    OpenStream {
-        header_block: Vec<u8>,
-        body: Option<Vec<u8>>,
-        is_head: bool,
-        handle: Arc<StreamHandle>,
-    },
-    ReturnWindow {
-        stream_id: u32,
-        increment: u32,
-    },
-    CancelStream {
-        stream_id: u32,
-    },
+    OpenStream(PendingOpen),
+    ReturnWindow { stream_id: u32, increment: u32 },
+    CancelStream { stream_id: u32 },
     Shutdown,
 }
 
@@ -492,7 +520,7 @@ fn h2_err_to_io(err: H2Error) -> io::Error {
     match err {
         H2Error::Io(io_err) => io_err,
         H2Error::Cancelled => io::Error::new(io::ErrorKind::ConnectionAborted, "HTTP/2 cancelled"),
-        H2Error::Protocol(msg) | H2Error::Retryable(msg) => {
+        H2Error::Protocol(msg) | H2Error::Unprocessed(msg) | H2Error::AmbiguousDisconnect(msg) => {
             io::Error::new(io::ErrorKind::InvalidData, msg)
         }
         H2Error::Http11Required => {
@@ -501,49 +529,58 @@ fn h2_err_to_io(err: H2Error) -> io::Error {
     }
 }
 
+pub(super) type ExitCallback = Arc<dyn Fn() + Send + Sync>;
+
 pub(super) struct H2Connection {
     cmd_tx: mpsc::Sender<Command>,
     wake: WakeHandle,
     draining: AtomicBool,
-    active_streams: AtomicUsize,
+    in_flight: AtomicUsize,
     max_concurrent: AtomicU32,
+    #[cfg(test)]
+    pub(super) frames_processed: AtomicUsize,
+    #[cfg(test)]
+    pub(super) data_chunks_allocated: AtomicUsize,
     thread: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl H2Connection {
-    pub(super) fn start<T: H2Io>(io: T) -> Arc<Self> {
+    pub(super) fn start<T: H2Io>(io: T, on_exit: Option<ExitCallback>) -> io::Result<Arc<Self>> {
         let wake = io.wake_handle();
         let (cmd_tx, cmd_rx) = mpsc::channel();
         let conn = Arc::new(Self {
             cmd_tx,
             wake,
             draining: AtomicBool::new(false),
-            active_streams: AtomicUsize::new(0),
+            in_flight: AtomicUsize::new(0),
             max_concurrent: AtomicU32::new(100),
+            #[cfg(test)]
+            frames_processed: AtomicUsize::new(0),
+            #[cfg(test)]
+            data_chunks_allocated: AtomicUsize::new(0),
             thread: Mutex::new(None),
         });
         let weak = Arc::downgrade(&conn);
-        let handle = thread::Builder::new()
+        let join = thread::Builder::new()
             .name("rgit-h2".into())
             .spawn(move || {
-                let mut actor = H2Actor::new(io, cmd_rx, weak);
+                let mut actor = H2Actor::new(io, cmd_rx, weak, on_exit);
                 actor.run();
-            });
-        if let Ok(join) = handle {
-            *conn.thread.lock().unwrap_or_else(PoisonError::into_inner) = Some(join);
-        } else {
-            conn.draining.store(true, Ordering::Release);
-        }
-        conn
+            })?;
+        *conn.thread.lock().unwrap_or_else(PoisonError::into_inner) = Some(join);
+        Ok(conn)
     }
 
     pub(super) fn is_usable(&self) -> bool {
         if self.draining.load(Ordering::Acquire) {
             return false;
         }
-        let active = self.active_streams.load(Ordering::Acquire);
         let max = self.max_concurrent.load(Ordering::Acquire) as usize;
-        active < max.max(1)
+        if max == 0 {
+            return false;
+        }
+        let in_flight = self.in_flight.load(Ordering::Acquire);
+        in_flight < max
     }
 
     fn send_cmd(&self, cmd: Command) {
@@ -560,19 +597,25 @@ impl H2Connection {
         authority: &str,
         path: &str,
         headers: &HeaderMap,
-        body: Option<Vec<u8>>,
+        body: Option<Arc<Vec<u8>>>,
         user_agent: &str,
         cancel: &Cancellation,
         read_timeout: Duration,
-        global_timeout: Duration,
+        deadline: Instant,
     ) -> Result<H2Response, H2Error> {
         if cancel.is_cancelled() {
             return Err(H2Error::Cancelled);
         }
-        if self.draining.load(Ordering::Acquire) {
-            return Err(H2Error::Retryable("HTTP/2 connection is draining"));
+        if Instant::now() >= deadline {
+            return Err(H2Error::Io(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "HTTP/2 global timeout exceeded",
+            )));
         }
-        let content_length = body.as_ref().map(Vec::len);
+        if self.draining.load(Ordering::Acquire) {
+            return Err(H2Error::Unprocessed("HTTP/2 connection is draining"));
+        }
+        let content_length = body.as_ref().map(|b| b.len());
         let header_block = hpack::encode_request_headers(
             method,
             scheme,
@@ -584,18 +627,26 @@ impl H2Connection {
         );
         let handle = Arc::new(StreamHandle::new());
         let is_head = method == "HEAD";
-        self.cmd_tx
-            .send(Command::OpenStream {
+        self.in_flight.fetch_add(1, Ordering::AcqRel);
+        if self
+            .cmd_tx
+            .send(Command::OpenStream(PendingOpen {
                 header_block,
                 body,
                 is_head,
-                handle: Arc::clone(&handle),
-            })
-            .map_err(|_| H2Error::Retryable("HTTP/2 actor closed"))?;
+                handle: PendingOpenHandle::new(Arc::clone(&handle)),
+            }))
+            .is_err()
+        {
+            self.in_flight.fetch_sub(1, Ordering::AcqRel);
+            return Err(H2Error::Unprocessed("HTTP/2 actor closed"));
+        }
         self.wake.wake();
 
-        let deadline = Instant::now() + global_timeout;
-        let head_deadline = (Instant::now() + read_timeout).min(deadline);
+        let head_deadline = Instant::now()
+            .checked_add(read_timeout)
+            .unwrap_or(deadline)
+            .min(deadline);
 
         let mut st = handle.state.lock().unwrap_or_else(PoisonError::into_inner);
         loop {
@@ -623,19 +674,26 @@ impl H2Connection {
                 return Err(err);
             }
             if cancel.is_cancelled() {
+                st.abandoned = true;
                 let sid = st.stream_id;
                 drop(st);
                 if sid != 0 {
                     self.send_cmd(Command::CancelStream { stream_id: sid });
+                } else {
+                    // Wake actor so it reaps the abandoned pending open promptly.
+                    self.wake.wake();
                 }
                 return Err(H2Error::Cancelled);
             }
             let now = Instant::now();
             if now >= head_deadline {
+                st.abandoned = true;
                 let sid = st.stream_id;
                 drop(st);
                 if sid != 0 {
                     self.send_cmd(Command::CancelStream { stream_id: sid });
+                } else {
+                    self.wake.wake();
                 }
                 return Err(H2Error::Io(io::Error::new(
                     io::ErrorKind::TimedOut,
@@ -670,7 +728,7 @@ struct ActiveStream {
     received_body_bytes: u64,
     recv_window: i64,
     send_window: i64,
-    pending_body: Option<Vec<u8>>,
+    pending_body: Option<Arc<Vec<u8>>>,
     body_offset: usize,
     remote_closed: bool,
 }
@@ -685,16 +743,22 @@ struct H2Actor<T: H2Io> {
     io: T,
     cmd_rx: mpsc::Receiver<Command>,
     conn: std::sync::Weak<H2Connection>,
+    on_exit: Option<ExitCallback>,
     hpack: hpack::Decoder,
     next_stream_id: u32,
+    peer_max_concurrent: u32,
     peer_max_frame_size: u32,
     peer_initial_window_size: u32,
+    encoder_table_size: usize,
+    pending_table_size_min: Option<usize>,
+    pending_table_size_final: Option<usize>,
     conn_send_window: i64,
     conn_recv_window: i64,
     conn_unacked_recv: u32,
     saw_server_settings: bool,
     draining: bool,
     streams: HashMap<u32, ActiveStream>,
+    pending_opens: VecDeque<PendingOpen>,
     send_queue: VecDeque<u32>,
     out_buf: Vec<u8>,
     out_pos: usize,
@@ -703,8 +767,27 @@ struct H2Actor<T: H2Io> {
     last_activity: Instant,
 }
 
+impl<T: H2Io> Drop for H2Actor<T> {
+    fn drop(&mut self) {
+        self.set_draining();
+        // Dropping `pending_opens` and draining `cmd_rx` invokes `PendingOpenHandle::drop`
+        // for every unadmitted caller so none ever wait for the 180s timeout.
+        self.pending_opens.clear();
+        while self.cmd_rx.try_recv().is_ok() {}
+        self.sync_in_flight();
+        if let Some(cb) = self.on_exit.take() {
+            cb();
+        }
+    }
+}
+
 impl<T: H2Io> H2Actor<T> {
-    fn new(io: T, cmd_rx: mpsc::Receiver<Command>, conn: std::sync::Weak<H2Connection>) -> Self {
+    fn new(
+        io: T,
+        cmd_rx: mpsc::Receiver<Command>,
+        conn: std::sync::Weak<H2Connection>,
+        on_exit: Option<ExitCallback>,
+    ) -> Self {
         let mut out_buf = Vec::with_capacity(4096);
         out_buf.extend_from_slice(frame::PREFACE);
         frame::write_settings(
@@ -730,16 +813,22 @@ impl<T: H2Io> H2Actor<T> {
             io,
             cmd_rx,
             conn,
+            on_exit,
             hpack: hpack::Decoder::new(hpack::DEFAULT_HEADER_TABLE_SIZE),
             next_stream_id: 1,
+            peer_max_concurrent: 100,
             peer_max_frame_size: frame::DEFAULT_MAX_FRAME_SIZE,
             peer_initial_window_size: frame::DEFAULT_INITIAL_WINDOW_SIZE,
+            encoder_table_size: hpack::DEFAULT_HEADER_TABLE_SIZE,
+            pending_table_size_min: None,
+            pending_table_size_final: None,
             conn_send_window: i64::from(frame::DEFAULT_INITIAL_WINDOW_SIZE),
             conn_recv_window: i64::from(OUR_CONN_WINDOW_SIZE),
             conn_unacked_recv: 0,
             saw_server_settings: false,
             draining: false,
             streams: HashMap::new(),
+            pending_opens: VecDeque::new(),
             send_queue: VecDeque::new(),
             out_buf,
             out_pos: 0,
@@ -756,21 +845,27 @@ impl<T: H2Io> H2Actor<T> {
         }
     }
 
-    fn sync_active_count(&self) {
+    fn sync_in_flight(&self) {
         if let Some(conn) = self.conn.upgrade() {
-            conn.active_streams
-                .store(self.streams.len(), Ordering::Release);
+            conn.in_flight.store(
+                self.streams.len().saturating_add(self.pending_opens.len()),
+                Ordering::Release,
+            );
         }
+    }
+
+    fn is_opened_client_stream(&self, stream_id: u32) -> bool {
+        stream_id != 0 && (stream_id & 1) == 1 && stream_id < self.next_stream_id
     }
 
     fn run(&mut self) {
         let mut read_scratch = vec![0u8; 65_536];
         loop {
             if !self.drain_commands() {
-                // Shutdown requested.
                 self.send_goaway_and_close(frame::ERR_NO_ERROR);
                 return;
             }
+            self.admit_pending_opens();
             self.enqueue_outbound_data();
 
             let mut need_write = match self.flush_outbound() {
@@ -796,7 +891,7 @@ impl<T: H2Io> H2Actor<T> {
                             self.abort_all(err);
                             return;
                         }
-                        // Flush any immediate ACKs / WINDOW_UPDATEs / newly unblocked DATA.
+                        self.admit_pending_opens();
                         self.enqueue_outbound_data();
                         match self.flush_outbound() {
                             Ok(more) => need_write = more,
@@ -818,7 +913,10 @@ impl<T: H2Io> H2Actor<T> {
                 self.io.close_gracefully();
                 return;
             }
-            if self.streams.is_empty() && self.last_activity.elapsed() >= IDLE_CLOSE_TIMEOUT {
+            if self.streams.is_empty()
+                && self.pending_opens.is_empty()
+                && self.last_activity.elapsed() >= IDLE_CLOSE_TIMEOUT
+            {
                 self.send_goaway_and_close(frame::ERR_NO_ERROR);
                 return;
             }
@@ -826,7 +924,7 @@ impl<T: H2Io> H2Actor<T> {
                 continue;
             }
 
-            let wait = if self.streams.is_empty() {
+            let wait = if self.streams.is_empty() && self.pending_opens.is_empty() {
                 IDLE_CLOSE_TIMEOUT.saturating_sub(self.last_activity.elapsed())
             } else {
                 ACTIVE_POLL_INTERVAL
@@ -841,49 +939,17 @@ impl<T: H2Io> H2Actor<T> {
     fn drain_commands(&mut self) -> bool {
         loop {
             match self.cmd_rx.try_recv() {
-                Ok(Command::OpenStream {
-                    header_block,
-                    body,
-                    is_head,
-                    handle,
-                }) => {
+                Ok(Command::OpenStream(open)) => {
                     self.last_activity = Instant::now();
                     if self.draining || self.next_stream_id >= MAX_CLIENT_STREAM_ID {
                         self.set_draining();
-                        handle.fail(H2Error::Retryable("HTTP/2 connection draining"));
+                        // Dropping `open` triggers `PendingOpenHandle::drop` -> Unprocessed.
+                        drop(open);
+                        self.sync_in_flight();
                         continue;
                     }
-                    let sid = self.next_stream_id;
-                    self.next_stream_id += 2;
-                    {
-                        let mut st = handle.state.lock().unwrap_or_else(PoisonError::into_inner);
-                        st.stream_id = sid;
-                    }
-                    let has_body = body.as_ref().is_some_and(|b| !b.is_empty());
-                    frame::write_headers_block(
-                        &mut self.out_buf,
-                        sid,
-                        &header_block,
-                        !has_body,
-                        self.peer_max_frame_size as usize,
-                    );
-                    let stream = ActiveStream {
-                        handle,
-                        is_head,
-                        headers_received: false,
-                        expected_content_length: None,
-                        received_body_bytes: 0,
-                        recv_window: i64::from(OUR_INITIAL_WINDOW_SIZE),
-                        send_window: i64::from(self.peer_initial_window_size),
-                        pending_body: if has_body { body } else { None },
-                        body_offset: 0,
-                        remote_closed: false,
-                    };
-                    self.streams.insert(sid, stream);
-                    if has_body {
-                        self.send_queue.push_back(sid);
-                    }
-                    self.sync_active_count();
+                    self.pending_opens.push_back(open);
+                    self.sync_in_flight();
                 }
                 Ok(Command::ReturnWindow {
                     stream_id,
@@ -904,7 +970,7 @@ impl<T: H2Io> H2Actor<T> {
                     if let Some(stream) = self.streams.remove(&stream_id) {
                         frame::write_rst_stream(&mut self.out_buf, stream_id, frame::ERR_CANCEL);
                         stream.handle.fail(H2Error::Cancelled);
-                        self.sync_active_count();
+                        self.sync_in_flight();
                     }
                 }
                 Ok(Command::Shutdown) => return false,
@@ -912,6 +978,94 @@ impl<T: H2Io> H2Actor<T> {
                 Err(mpsc::TryRecvError::Disconnected) => return false,
             }
         }
+    }
+
+    fn admit_pending_opens(&mut self) {
+        // Reap any abandoned pending opens even when at peer stream capacity.
+        self.pending_opens.retain(|open| {
+            open.handle.0.as_ref().is_some_and(|h| {
+                !h.state
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .abandoned
+            })
+        });
+
+        while !self.draining
+            && self.streams.len() < (self.peer_max_concurrent as usize)
+            && let Some(mut open) = self.pending_opens.pop_front()
+        {
+            if self.next_stream_id >= MAX_CLIENT_STREAM_ID {
+                self.set_draining();
+                drop(open);
+                break;
+            }
+            let Some(handle) = open.handle.take() else {
+                continue;
+            };
+            let sid = {
+                let mut st = handle.state.lock().unwrap_or_else(PoisonError::into_inner);
+                if st.abandoned {
+                    continue;
+                }
+                let sid = self.next_stream_id;
+                self.next_stream_id += 2;
+                st.stream_id = sid;
+                sid
+            };
+
+            super::H2_STREAMS_OPENED.fetch_add(1, Ordering::Relaxed);
+
+            // Emit any RFC 7541 §4.2 Dynamic Table Size Updates required by peer SETTINGS
+            // in exact wire order at the start of this header block.
+            let header_block = if self.pending_table_size_final.is_some() {
+                let mut prefixed = Vec::with_capacity(open.header_block.len() + 10);
+                let final_size = self
+                    .pending_table_size_final
+                    .take()
+                    .unwrap_or(self.encoder_table_size);
+                if let Some(min_size) = self.pending_table_size_min.take()
+                    && min_size < final_size
+                {
+                    hpack::encode_table_size_update(&mut prefixed, min_size);
+                }
+                hpack::encode_table_size_update(&mut prefixed, final_size);
+                self.encoder_table_size = final_size;
+                prefixed.extend_from_slice(&open.header_block);
+                prefixed
+            } else {
+                open.header_block
+            };
+
+            let has_body = open.body.as_ref().is_some_and(|b| !b.is_empty());
+            frame::write_headers_block(
+                &mut self.out_buf,
+                sid,
+                &header_block,
+                !has_body,
+                self.peer_max_frame_size as usize,
+            );
+            let stream = ActiveStream {
+                handle,
+                is_head: open.is_head,
+                headers_received: false,
+                expected_content_length: None,
+                received_body_bytes: 0,
+                recv_window: i64::from(OUR_INITIAL_WINDOW_SIZE),
+                send_window: i64::from(self.peer_initial_window_size),
+                pending_body: if has_body { open.body } else { None },
+                body_offset: 0,
+                remote_closed: false,
+            };
+            self.streams.insert(sid, stream);
+            if has_body {
+                self.send_queue.push_back(sid);
+            }
+        }
+        if self.draining {
+            self.pending_opens.clear();
+        }
+        self.sync_in_flight();
     }
 
     fn enqueue_outbound_data(&mut self) {
@@ -964,18 +1118,54 @@ impl<T: H2Io> H2Actor<T> {
         }
     }
 
+    fn has_sendable_data(&self) -> bool {
+        self.conn_send_window > 0
+            && self.send_queue.iter().any(|sid| {
+                self.streams
+                    .get(sid)
+                    .is_some_and(|s| s.pending_body.is_some() && s.send_window > 0)
+            })
+    }
+
     fn flush_outbound(&mut self) -> io::Result<bool> {
+        // Flush any already-encrypted TLS records first so rustls's internal send buffer
+        // has room before writing new plaintext frames.
+        if self.io.flush_wire()? {
+            return Ok(true);
+        }
         while self.out_pos < self.out_buf.len() {
             match self.io.write_plaintext(&self.out_buf[self.out_pos..]) {
                 Ok(0) => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::WriteZero,
-                        "HTTP/2 plaintext write zero",
-                    ));
+                    // rustls's plaintext writer returns Ok(0) when its internal 64 KiB
+                    // encrypted send buffer is full. Drain TLS ciphertext before retrying.
+                    if self.io.flush_wire()? {
+                        break;
+                    }
+                    match self.io.write_plaintext(&self.out_buf[self.out_pos..]) {
+                        Ok(0) => {
+                            return Err(io::Error::new(
+                                io::ErrorKind::WriteZero,
+                                "HTTP/2 plaintext write zero after TLS flush",
+                            ));
+                        }
+                        Ok(n) => {
+                            self.out_pos += n;
+                            self.last_activity = Instant::now();
+                            if self.io.flush_wire()? {
+                                break;
+                            }
+                        }
+                        Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
+                        Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(err) => return Err(err),
+                    }
                 }
                 Ok(n) => {
                     self.out_pos += n;
                     self.last_activity = Instant::now();
+                    if self.io.flush_wire()? {
+                        break;
+                    }
                 }
                 Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
                 Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
@@ -990,9 +1180,9 @@ impl<T: H2Io> H2Actor<T> {
             self.out_pos = 0;
         }
         let wire_pending = self.io.flush_wire()?;
-        let has_more_data = self.out_pos < self.out_buf.len()
-            || (!self.send_queue.is_empty() && self.conn_send_window > 0);
-        Ok(wire_pending || has_more_data)
+        let has_more =
+            wire_pending || self.out_pos < self.out_buf.len() || self.has_sendable_data();
+        Ok(has_more)
     }
 
     fn process_frames(&mut self) -> Result<(), H2Error> {
@@ -1014,6 +1204,10 @@ impl<T: H2Io> H2Actor<T> {
             }
             let payload = &buf[cursor + frame::HEADER_LEN..cursor + total];
             cursor += total;
+            #[cfg(test)]
+            if let Some(conn) = self.conn.upgrade() {
+                conn.frames_processed.fetch_add(1, Ordering::Relaxed);
+            }
             if let Err(err) = self.handle_frame(hdr, payload) {
                 result = Err(err);
                 break;
@@ -1097,9 +1291,28 @@ impl<T: H2Io> H2Actor<T> {
         })?;
         for s in settings {
             match s {
+                frame::Setting::EnablePush(true) => {
+                    // RFC 9113 §6.5.2: server MUST NOT send SETTINGS_ENABLE_PUSH=1.
+                    self.send_goaway_and_close(frame::ERR_PROTOCOL_ERROR);
+                    return Err(H2Error::Protocol(
+                        "server advertised SETTINGS_ENABLE_PUSH=1",
+                    ));
+                }
+                frame::Setting::EnablePush(false) => {}
+                frame::Setting::HeaderTableSize(new_size) => {
+                    let target = (new_size as usize).min(hpack::DEFAULT_HEADER_TABLE_SIZE);
+                    if target < self.encoder_table_size || self.pending_table_size_final.is_some() {
+                        let min_so_far = self
+                            .pending_table_size_min
+                            .map_or(target, |prev| prev.min(target));
+                        self.pending_table_size_min = Some(min_so_far);
+                        self.pending_table_size_final = Some(target);
+                    }
+                }
                 frame::Setting::MaxConcurrentStreams(max) => {
+                    self.peer_max_concurrent = max;
                     if let Some(conn) = self.conn.upgrade() {
-                        conn.max_concurrent.store(max.max(1), Ordering::Release);
+                        conn.max_concurrent.store(max, Ordering::Release);
                     }
                 }
                 frame::Setting::InitialWindowSize(new_size) => {
@@ -1116,10 +1329,7 @@ impl<T: H2Io> H2Actor<T> {
                 frame::Setting::MaxFrameSize(size) => {
                     self.peer_max_frame_size = size;
                 }
-                frame::Setting::HeaderTableSize(_)
-                | frame::Setting::EnablePush(_)
-                | frame::Setting::MaxHeaderListSize(_)
-                | frame::Setting::Unknown(_, _) => {}
+                frame::Setting::MaxHeaderListSize(_) | frame::Setting::Unknown(_, _) => {}
             }
         }
         frame::write_settings_ack(&mut self.out_buf);
@@ -1148,6 +1358,10 @@ impl<T: H2Io> H2Actor<T> {
             self.send_goaway_and_close(frame::ERR_FRAME_SIZE_ERROR);
             return Err(H2Error::Protocol("invalid HTTP/2 WINDOW_UPDATE length"));
         }
+        if hdr.stream_id != 0 && !self.is_opened_client_stream(hdr.stream_id) {
+            self.send_goaway_and_close(frame::ERR_PROTOCOL_ERROR);
+            return Err(H2Error::Protocol("HTTP/2 WINDOW_UPDATE on idle stream"));
+        }
         let inc =
             u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]) & 0x7fff_ffff;
         if inc == 0 {
@@ -1164,7 +1378,7 @@ impl<T: H2Io> H2Actor<T> {
                 stream
                     .handle
                     .fail(H2Error::Protocol("zero HTTP/2 stream WINDOW_UPDATE"));
-                self.sync_active_count();
+                self.sync_in_flight();
             }
             return Ok(());
         }
@@ -1188,16 +1402,18 @@ impl<T: H2Io> H2Actor<T> {
                 stream
                     .handle
                     .fail(H2Error::Protocol("HTTP/2 stream send window overflow"));
-                self.sync_active_count();
+                self.sync_in_flight();
             }
         }
         Ok(())
     }
 
     fn handle_headers(&mut self, hdr: FrameHeader, payload: &[u8]) -> Result<(), H2Error> {
-        if hdr.stream_id == 0 {
+        if !self.is_opened_client_stream(hdr.stream_id) {
             self.send_goaway_and_close(frame::ERR_PROTOCOL_ERROR);
-            return Err(H2Error::Protocol("HTTP/2 HEADERS on stream 0"));
+            return Err(H2Error::Protocol(
+                "HTTP/2 HEADERS on idle or unsolicited stream",
+            ));
         }
         let frag = frame::headers_fragment(payload, hdr.flags).map_err(|code| {
             self.send_goaway_and_close(code);
@@ -1245,7 +1461,7 @@ impl<T: H2Io> H2Actor<T> {
         end_stream: bool,
         block: &[u8],
     ) -> Result<(), H2Error> {
-        // Always decode HPACK even if stream was cancelled so the dynamic table stays in sync.
+        // Always decode HPACK even if stream was locally cancelled so the dynamic table stays in sync.
         let raw = self.hpack.decode_block(block).map_err(|_| {
             self.send_goaway_and_close(0x9); // COMPRESSION_ERROR
             H2Error::Protocol("HTTP/2 HPACK decode error")
@@ -1265,7 +1481,7 @@ impl<T: H2Io> H2Actor<T> {
                     stream
                         .handle
                         .fail(H2Error::Protocol("invalid HTTP/2 trailers"));
-                    self.sync_active_count();
+                    self.sync_in_flight();
                 }
                 return Ok(());
             }
@@ -1285,7 +1501,7 @@ impl<T: H2Io> H2Actor<T> {
                     stream
                         .handle
                         .fail(H2Error::Protocol("malformed HTTP/2 response headers"));
-                    self.sync_active_count();
+                    self.sync_in_flight();
                 }
                 return Ok(());
             }
@@ -1298,7 +1514,7 @@ impl<T: H2Io> H2Actor<T> {
                 stream
                     .handle
                     .fail(H2Error::Protocol("HTTP/2 1xx response with END_STREAM"));
-                self.sync_active_count();
+                self.sync_in_flight();
             }
             return Ok(());
         }
@@ -1315,15 +1531,17 @@ impl<T: H2Io> H2Actor<T> {
                     stream
                         .handle
                         .fail(H2Error::Protocol("invalid HTTP/2 Content-Length"));
-                    self.sync_active_count();
+                    self.sync_in_flight();
                 }
                 return Ok(());
             }
         };
 
         stream.headers_received = true;
+        // HEAD, 204, and 304 responses cannot carry a message body on the wire, while
+        // preserving any advertised Content-Length header (e.g. for bundle-uri HEAD probes).
         stream.expected_content_length = if stream.is_head || matches!(status, 204 | 304) {
-            None
+            Some(0)
         } else {
             expected_len
         };
@@ -1343,9 +1561,9 @@ impl<T: H2Io> H2Actor<T> {
     }
 
     fn handle_data(&mut self, hdr: FrameHeader, payload: &[u8]) -> Result<(), H2Error> {
-        if hdr.stream_id == 0 {
+        if !self.is_opened_client_stream(hdr.stream_id) {
             self.send_goaway_and_close(frame::ERR_PROTOCOL_ERROR);
-            return Err(H2Error::Protocol("HTTP/2 DATA on stream 0"));
+            return Err(H2Error::Protocol("HTTP/2 DATA on idle or invalid stream"));
         }
         // RFC 9113 §6.9.1: connection flow control counts the full DATA payload including padding.
         let flow_len = hdr.length;
@@ -1373,7 +1591,7 @@ impl<T: H2Io> H2Actor<T> {
         let end_stream = (hdr.flags & frame::FLAG_END_STREAM) != 0;
 
         let Some(stream) = self.streams.get_mut(&hdr.stream_id) else {
-            // Stream may have been cancelled by the client while DATA was in flight.
+            // Stream was opened by us and locally cancelled while DATA was in flight.
             return Ok(());
         };
         if !stream.headers_received {
@@ -1386,7 +1604,7 @@ impl<T: H2Io> H2Actor<T> {
                 stream
                     .handle
                     .fail(H2Error::Protocol("HTTP/2 DATA before response HEADERS"));
-                self.sync_active_count();
+                self.sync_in_flight();
             }
             return Ok(());
         }
@@ -1401,7 +1619,7 @@ impl<T: H2Io> H2Actor<T> {
                 stream
                     .handle
                     .fail(H2Error::Protocol("HTTP/2 stream flow-control violation"));
-                self.sync_active_count();
+                self.sync_in_flight();
             }
             return Ok(());
         }
@@ -1426,7 +1644,7 @@ impl<T: H2Io> H2Actor<T> {
                 stream
                     .handle
                     .fail(H2Error::Protocol("HTTP/2 body exceeded Content-Length"));
-                self.sync_active_count();
+                self.sync_in_flight();
             }
             return Ok(());
         }
@@ -1437,7 +1655,22 @@ impl<T: H2Io> H2Actor<T> {
                 .state
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            st.chunks.push_back(data.to_vec());
+            // Coalesce small DATA frames up to 32 KiB per chunk so 1-byte DATA floods
+            // cannot trigger millions of Vec allocations within a 4 MiB stream window.
+            if let Some(back) = st.chunks.back_mut()
+                && back.len().saturating_add(data.len()) <= DATA_COALESCE_CAP
+            {
+                back.extend_from_slice(data);
+            } else {
+                let mut chunk =
+                    Vec::with_capacity(data.len().min(DATA_COALESCE_CAP).max(data.len()));
+                chunk.extend_from_slice(data);
+                st.chunks.push_back(chunk);
+                #[cfg(test)]
+                if let Some(conn) = self.conn.upgrade() {
+                    conn.data_chunks_allocated.fetch_add(1, Ordering::Relaxed);
+                }
+            }
             stream.handle.ready.notify_all();
         }
         if end_stream {
@@ -1454,7 +1687,7 @@ impl<T: H2Io> H2Actor<T> {
             frame::write_rst_stream(&mut self.out_buf, stream_id, frame::ERR_NO_ERROR);
         }
         stream.remote_closed = true;
-        self.sync_active_count();
+        self.sync_in_flight();
         if let Some(expected) = stream.expected_content_length
             && stream.received_body_bytes != expected
         {
@@ -1474,9 +1707,11 @@ impl<T: H2Io> H2Actor<T> {
     }
 
     fn handle_rst_stream(&mut self, hdr: FrameHeader, payload: &[u8]) -> Result<(), H2Error> {
-        if hdr.stream_id == 0 {
+        if !self.is_opened_client_stream(hdr.stream_id) {
             self.send_goaway_and_close(frame::ERR_PROTOCOL_ERROR);
-            return Err(H2Error::Protocol("HTTP/2 RST_STREAM on stream 0"));
+            return Err(H2Error::Protocol(
+                "HTTP/2 RST_STREAM on idle or invalid stream",
+            ));
         }
         if payload.len() != 4 {
             self.send_goaway_and_close(frame::ERR_FRAME_SIZE_ERROR);
@@ -1484,9 +1719,9 @@ impl<T: H2Io> H2Actor<T> {
         }
         let code = u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]);
         if let Some(stream) = self.streams.remove(&hdr.stream_id) {
-            self.sync_active_count();
+            self.sync_in_flight();
             let err = if code == frame::ERR_REFUSED_STREAM && !stream.headers_received {
-                H2Error::Retryable("HTTP/2 server refused stream")
+                H2Error::Unprocessed("HTTP/2 server refused stream")
             } else if code == frame::ERR_HTTP_1_1_REQUIRED {
                 H2Error::Http11Required
             } else {
@@ -1511,6 +1746,9 @@ impl<T: H2Io> H2Actor<T> {
         let code = u32::from_be_bytes([payload[4], payload[5], payload[6], payload[7]]);
         self.set_draining();
 
+        // Any queued opens not yet written to the wire are guaranteed unprocessed.
+        self.pending_opens.clear();
+
         let unprocessed: Vec<u32> = self
             .streams
             .keys()
@@ -1522,7 +1760,7 @@ impl<T: H2Io> H2Actor<T> {
                 let err = if code == frame::ERR_HTTP_1_1_REQUIRED {
                     H2Error::Http11Required
                 } else if !stream.headers_received {
-                    H2Error::Retryable("HTTP/2 GOAWAY before stream processed")
+                    H2Error::Unprocessed("HTTP/2 GOAWAY before stream processed")
                 } else {
                     H2Error::Protocol("HTTP/2 peer sent GOAWAY")
                 };
@@ -1537,17 +1775,18 @@ impl<T: H2Io> H2Actor<T> {
                 }
             }
         }
-        self.sync_active_count();
+        self.sync_in_flight();
         Ok(())
     }
 
     fn handle_eof(&mut self) {
         self.set_draining();
+        self.pending_opens.clear();
         for (sid, stream) in self.streams.drain() {
             // Reusing an idle pooled connection whose peer closed right before our stream arrived
-            // is safely retryable if no response headers were received yet.
+            // is only retryable for idempotent requests (never for receive-pack POST).
             let err = if sid > 1 && !stream.headers_received {
-                H2Error::Retryable("HTTP/2 peer closed idle connection")
+                H2Error::AmbiguousDisconnect("HTTP/2 peer closed idle connection")
             } else {
                 H2Error::Io(io::Error::new(
                     io::ErrorKind::UnexpectedEof,
@@ -1556,11 +1795,12 @@ impl<T: H2Io> H2Actor<T> {
             };
             stream.handle.fail(err);
         }
-        self.sync_active_count();
+        self.sync_in_flight();
     }
 
     fn abort_all_io(&mut self, err: io::Error) {
         self.set_draining();
+        self.pending_opens.clear();
         let kind = err.kind();
         let msg = err.to_string();
         for (sid, stream) in self.streams.drain() {
@@ -1572,20 +1812,22 @@ impl<T: H2Io> H2Actor<T> {
                         | io::ErrorKind::ConnectionReset
                         | io::ErrorKind::UnexpectedEof
                 ) {
-                H2Error::Retryable("HTTP/2 pooled connection reset before response")
+                H2Error::AmbiguousDisconnect("HTTP/2 pooled connection reset before response")
             } else {
                 H2Error::Io(io::Error::new(kind, msg.clone()))
             };
             stream.handle.fail(stream_err);
         }
-        self.sync_active_count();
+        self.sync_in_flight();
     }
 
     fn abort_all(&mut self, err: H2Error) {
         self.set_draining();
+        self.pending_opens.clear();
         let reason = match err {
-            H2Error::Protocol(msg) => msg,
-            H2Error::Retryable(msg) => msg,
+            H2Error::Protocol(msg)
+            | H2Error::Unprocessed(msg)
+            | H2Error::AmbiguousDisconnect(msg) => msg,
             H2Error::Http11Required => "server requires HTTP/1.1",
             H2Error::Cancelled => "HTTP/2 cancelled",
             H2Error::Io(_) => "HTTP/2 I/O error",
@@ -1593,7 +1835,7 @@ impl<T: H2Io> H2Actor<T> {
         for (_, stream) in self.streams.drain() {
             stream.handle.fail(H2Error::Protocol(reason));
         }
-        self.sync_active_count();
+        self.sync_in_flight();
     }
 
     fn send_goaway_and_close(&mut self, code: u32) {
@@ -1607,7 +1849,7 @@ impl<T: H2Io> H2Actor<T> {
 fn parse_content_length(headers: &HeaderMap) -> Result<Option<u64>, ()> {
     let mut parsed: Option<u64> = None;
     for val in headers.get_all(header::CONTENT_LENGTH) {
-        let s = val.to_str().map_err(|_| ())?.trim();
+        let s = val.to_str().map_err(|_| ())?;
         if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
             return Err(());
         }

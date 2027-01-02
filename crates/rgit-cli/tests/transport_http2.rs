@@ -12,7 +12,7 @@ use std::{
     path::{Path, PathBuf},
     process::Stdio,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     thread::{self, JoinHandle},
@@ -36,6 +36,11 @@ struct H2ServerMetrics {
     h2_streams: AtomicUsize,
     h1_requests: AtomicUsize,
     saw_never_indexed_auth: AtomicBool,
+    max_receive_pack_post_bytes: AtomicUsize,
+    /// `(conn_id, start, end)` recorded for every `/seed.bundle` Range GET.
+    bundle_ranges: Mutex<Vec<(usize, usize, usize)>>,
+    /// Number of overlapping bundle Range GETs buffered simultaneously on one H2 connection.
+    peak_concurrent_bundle_ranges: AtomicUsize,
 }
 
 impl Default for H2ServerMetrics {
@@ -47,6 +52,9 @@ impl Default for H2ServerMetrics {
             h2_streams: AtomicUsize::new(0),
             h1_requests: AtomicUsize::new(0),
             saw_never_indexed_auth: AtomicBool::new(false),
+            max_receive_pack_post_bytes: AtomicUsize::new(0),
+            bundle_ranges: Mutex::new(Vec::new()),
+            peak_concurrent_bundle_ranges: AtomicUsize::new(0),
         }
     }
 }
@@ -55,6 +63,9 @@ struct BundleSpec {
     path: String,
     bytes: Vec<u8>,
     redirect: bool,
+    /// Wait for this many overlapping range GET streams on the same H2 connection
+    /// before answering them, proving true HTTP/2 stream multiplexing!
+    overlap_gate: usize,
 }
 
 struct H2TestServer {
@@ -182,8 +193,16 @@ fn handle_conn(
     let negotiated_h2 = conn.alpn_protocol() == Some(b"h2");
     let mut stream = rustls::StreamOwned::new(conn, socket);
     if negotiated_h2 {
-        metrics.h2_conns.fetch_add(1, Ordering::SeqCst);
-        serve_h2(&mut stream, &metrics, &root, &bundle, &redirect_from, &stop)?;
+        let conn_id = metrics.h2_conns.fetch_add(1, Ordering::SeqCst) + 1;
+        serve_h2(
+            conn_id,
+            &mut stream,
+            &metrics,
+            &root,
+            &bundle,
+            &redirect_from,
+            &stop,
+        )?;
     } else {
         metrics.h1_conns.fetch_add(1, Ordering::SeqCst);
         serve_h1(&mut stream, &metrics, &root, &bundle, &redirect_from)?;
@@ -492,6 +511,7 @@ fn dispatch_request(
 }
 
 fn serve_h2(
+    conn_id: usize,
     stream: &mut (impl Read + Write),
     metrics: &H2ServerMetrics,
     root: &Path,
@@ -522,6 +542,8 @@ fn serve_h2(
         body: Vec<u8>,
     }
     let mut pending: HashMap<u32, PendingReq> = HashMap::new();
+    let mut held_bundle_ranges: Vec<(u32, PendingReq)> = Vec::new();
+    let overlap_gate = bundle.as_ref().map_or(0, |b| b.overlap_gate);
 
     while !stop.load(Ordering::Acquire) {
         let mut hdr = [0u8; 9];
@@ -549,22 +571,19 @@ fn serve_h2(
 
         match kind {
             4 => {
-                // SETTINGS
                 if (flags & 1) == 0 {
                     write_h2_frame(stream, 4, 1, 0, &[])?;
                     stream.flush()?;
                 }
             }
             6 => {
-                // PING
                 if (flags & 1) == 0 && payload.len() == 8 {
                     write_h2_frame(stream, 6, 1, 0, &payload)?;
                     stream.flush()?;
                 }
             }
-            7 => break, // GOAWAY
+            7 => break,
             1 => {
-                // HEADERS
                 let decoded = decode_client_hpack(&payload, &metrics.saw_never_indexed_auth);
                 let mut method = String::new();
                 let mut path = String::new();
@@ -585,6 +604,50 @@ fn serve_h2(
                 };
                 if (flags & 1) != 0 {
                     metrics.h2_streams.fetch_add(1, Ordering::SeqCst);
+                    let is_bundle_range = bundle.as_ref().is_some_and(|b| req.path == b.path)
+                        && req.method == "GET"
+                        && req.headers.iter().any(|(k, _)| k == "range");
+                    if is_bundle_range {
+                        if let Some((_, range)) = req.headers.iter().find(|(k, _)| k == "range")
+                            && let Some(spec) = range.strip_prefix("bytes=")
+                            && let Some((s, e)) = spec.split_once('-')
+                            && let (Ok(start), Ok(end)) = (s.parse::<usize>(), e.parse::<usize>())
+                        {
+                            metrics
+                                .bundle_ranges
+                                .lock()
+                                .unwrap()
+                                .push((conn_id, start, end));
+                        }
+                        if overlap_gate > 1 {
+                            held_bundle_ranges.push((sid, req));
+                            let live = held_bundle_ranges.len();
+                            metrics
+                                .peak_concurrent_bundle_ranges
+                                .fetch_max(live, Ordering::SeqCst);
+                            if live >= overlap_gate {
+                                for (held_sid, held_req) in held_bundle_ranges.drain(..) {
+                                    let (status, resp_headers, resp_body) = dispatch_request(
+                                        &held_req.method,
+                                        &held_req.path,
+                                        &held_req.headers,
+                                        &held_req.body,
+                                        root,
+                                        bundle,
+                                        redirect_from,
+                                    )?;
+                                    send_h2_response(
+                                        stream,
+                                        held_sid,
+                                        status,
+                                        &resp_headers,
+                                        &resp_body,
+                                    )?;
+                                }
+                            }
+                            continue;
+                        }
+                    }
                     let (status, resp_headers, resp_body) = dispatch_request(
                         &req.method,
                         &req.path,
@@ -600,11 +663,15 @@ fn serve_h2(
                 }
             }
             0 => {
-                // DATA
                 if let Some(req) = pending.get_mut(&sid) {
                     req.body.extend_from_slice(&payload);
                     if (flags & 1) != 0 {
                         let req = pending.remove(&sid).unwrap();
+                        if req.path.ends_with("/git-receive-pack") {
+                            metrics
+                                .max_receive_pack_post_bytes
+                                .fetch_max(req.body.len(), Ordering::SeqCst);
+                        }
                         metrics.h2_streams.fetch_add(1, Ordering::SeqCst);
                         let (status, resp_headers, resp_body) = dispatch_request(
                             &req.method,
@@ -683,7 +750,9 @@ fn serve_h1(
     let (status, resp_headers, resp_body) =
         dispatch_request(&method, &path, &headers, &body, root, bundle, redirect_from)?;
     let out = reader.into_inner();
-    write!(out, "HTTP/1.1 {status} OK\r\nConnection: close\r\n")?;
+    // Advertise keep-alive and then close the TLS connection after returning from `serve_h1`,
+    // exercising `PreconnectedTlsTransport::is_open()` peer-shutdown detection on pooled HTTP/1.1.
+    write!(out, "HTTP/1.1 {status} OK\r\nConnection: keep-alive\r\n")?;
     for (k, v) in resp_headers {
         write!(out, "{k}: {v}\r\n")?;
     }
@@ -747,8 +816,14 @@ fn smart_http2_clone_fetch_push_sha1_and_sha256_single_tls_handshake() -> Result
         assert_eq!(fetched.updated.len(), 1);
         git(&target, &["fsck", "--strict"])?;
 
-        // 3. Push over HTTP/2 (including a >64 KiB packfile exercising H2 DATA flow control).
-        let big = vec![b'A'; 128 * 1024];
+        // 3. Push over HTTP/2 with incompressible >128 KiB payload so the wire POST exceeds
+        //    65,536 bytes (rustls's default 64 KiB send buffer + 64 KiB MAX_FRAME_SIZE).
+        let mut big = vec![0u8; 200 * 1024];
+        let mut rng: u64 = 0x517c_c1b7_2722_0a95;
+        for b in &mut big {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+            *b = (rng >> 56) as u8;
+        }
         fs::write(target.join("big.bin"), &big)?;
         git(&target, &["config", "user.name", "H2"])?;
         git(&target, &["config", "user.email", "h2@example.invalid"])?;
@@ -768,6 +843,14 @@ fn smart_http2_clone_fetch_push_sha1_and_sha256_single_tls_handshake() -> Result
         assert_eq!(
             pushed.refs[b"refs/heads/h2-branch".as_slice()],
             transport::PushStatus::Accepted
+        );
+        let post_len = server
+            .metrics
+            .max_receive_pack_post_bytes
+            .load(Ordering::SeqCst);
+        assert!(
+            post_len > 65_536,
+            "{hash}: receive-pack POST must exceed 64 KiB to exercise rustls send buffer backpressure, got {post_len}"
         );
         git(&root.join("server.git"), &["fsck", "--strict"])?;
 
@@ -819,9 +902,9 @@ fn smart_http2_honors_http_version_http11_and_alpn_fallback() -> Result {
 fn smart_http2_bundle_uri_multiplexes_parallel_ranges_on_one_tls_handshake() -> Result {
     let source = fixture("sha1")?;
     let root = source.path();
-    // Create a >4 MiB compressible-resistant blob so the bundle exceeds RANGE_MIN (4 MiB)
-    // and triggers 4 parallel HTTP/2 range workers!
-    let mut blob = vec![0u8; 5 * 1024 * 1024];
+    // Create a >12 MiB incompressible blob so `Fanout` (RANGE_MIN = 4 MiB) splits the bundle
+    // into all 4 concurrent HTTP/2 range streams (`13 MiB / 4 MiB = 4` spans).
+    let mut blob = vec![0u8; 13 * 1024 * 1024];
     let mut x: u64 = 0x1234_5678_9abc_def0;
     for b in &mut blob {
         x = x.wrapping_mul(6364136223846793005).wrapping_add(1);
@@ -832,10 +915,9 @@ fn smart_http2_bundle_uri_multiplexes_parallel_ranges_on_one_tls_handshake() -> 
     git(root, &["commit", "-m", "large seed commit"])?;
     git(root, &["bundle", "create", "seed.bundle", "--all"])?;
     let bundle_bytes = fs::read(root.join("seed.bundle"))?;
-    assert!(
-        bundle_bytes.len() > 4 * 1024 * 1024,
-        "bundle must exceed 4 MiB RANGE_MIN threshold"
-    );
+    let bundle_len = bundle_bytes.len();
+    let expected_ranges = bundle_len.div_ceil(4 * 1024 * 1024).clamp(2, 4);
+    assert_eq!(expected_ranges, 4, "bundle must trigger 4 parallel ranges");
     git(root, &["clone", "--bare", ".", "server.git"])?;
 
     let server = H2TestServer::start(
@@ -845,6 +927,7 @@ fn smart_http2_bundle_uri_multiplexes_parallel_ranges_on_one_tls_handshake() -> 
             path: "/seed.bundle".into(),
             bytes: bundle_bytes,
             redirect: false,
+            overlap_gate: expected_ranges,
         }),
         None,
     )?;
@@ -870,18 +953,35 @@ fn smart_http2_bundle_uri_multiplexes_parallel_ranges_on_one_tls_handshake() -> 
     git(&target, &["fsck", "--strict"])?;
     assert_eq!(fs::read(target.join("big-seed.bin"))?, blob);
 
-    // Note: clone uses 1 HttpAgent for Smart HTTP v2 and 1 HttpAgent for bundle_uri::seed
-    // (custom-root Specific H2Pools -> at most 2 TLS handshakes total; ALL 5 bundle requests
-    // HEAD + 4 parallel Range GETs share ONE TLS handshake!).
+    // Verify ALL 4 range GETs arrived CONCURRENTLY on the SAME single H2 connection
+    // (overlap_gate = 4 would deadlock serial requests!), and their spans cover the entire bundle.
+    assert_eq!(
+        server
+            .metrics
+            .peak_concurrent_bundle_ranges
+            .load(Ordering::SeqCst),
+        4,
+        "expected 4 overlapping range GETs multiplexed concurrently on one H2 connection"
+    );
+    let mut ranges = server.metrics.bundle_ranges.lock().unwrap().clone();
+    assert_eq!(ranges.len(), 4);
+    let bundle_conn_id = ranges[0].0;
+    assert!(
+        ranges.iter().all(|(cid, _, _)| *cid == bundle_conn_id),
+        "all 4 range streams must share one H2 connection: {ranges:?}"
+    );
+    ranges.sort_by_key(|&(_, start, _)| start);
+    let mut expected_start = 0usize;
+    for (_, start, end) in ranges {
+        assert_eq!(start, expected_start);
+        assert!(end >= start);
+        expected_start = end + 1;
+    }
+    assert_eq!(expected_start, bundle_len);
     let accepts = server.metrics.tls_accepts.load(Ordering::SeqCst);
-    let streams = server.metrics.h2_streams.load(Ordering::SeqCst);
     assert!(
         accepts <= 2,
-        "expected <=2 TLS handshakes (1 smart-http + 1 multiplexed bundle-uri), got {accepts} (streams={streams})"
-    );
-    assert!(
-        streams >= 8,
-        "expected HEAD + 4 range streams + smart HTTP streams over H2, got {streams}"
+        "expected <=2 TLS handshakes (1 smart-http + 1 multiplexed bundle-uri), got {accepts}"
     );
     server.finish();
     Ok(())
@@ -900,6 +1000,7 @@ fn smart_http2_preserves_redirect_and_tls_security_invariants() -> Result {
             path: "/redir.bundle".into(),
             bytes: Vec::new(),
             redirect: true,
+            overlap_gate: 0,
         }),
         Some("/moved.git".into()),
     )?;

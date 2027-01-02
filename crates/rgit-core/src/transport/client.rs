@@ -422,21 +422,20 @@ impl<'a> Http<'a> {
     pub(super) fn request(
         &mut self,
         service: Service,
-        request: Option<&[u8]>,
+        request: Option<Vec<u8>>,
     ) -> Result<impl Read + use<>, Error> {
         let service_name = service.name();
         let advertisement = format!("/info/refs?service={service_name}");
-        let path = if request.is_some() {
+        let is_post = request.is_some();
+        let body = request.map(Arc::new);
+        let idempotent = !is_post || matches!(service, Service::Upload);
+        let path = if is_post {
             format!("/{service_name}")
         } else {
             advertisement.clone()
         };
         let mut url = format!("{}{path}", self.base);
-        let content = if request.is_some() {
-            "result"
-        } else {
-            "advertisement"
-        };
+        let content = if is_post { "result" } else { "advertisement" };
         let mut redirects = 0;
         loop {
             self.options.cancellation.check()?;
@@ -449,20 +448,21 @@ impl<'a> Http<'a> {
             {
                 headers.insert("git-protocol", header::HeaderValue::from_static(version));
             }
-            let (method, body) = if let Some(data) = request {
+            let method = if is_post {
                 let mime =
                     header::HeaderValue::from_str(&format!("application/x-{service_name}-request"))
                         .map_err(|_| Error::Protocol("invalid Smart Git Content-Type"))?;
                 headers.insert(header::CONTENT_TYPE, mime);
-                ("POST", Some(data))
+                "POST"
             } else {
-                ("GET", None)
+                "GET"
             };
             let response = self.agent.send(
                 method,
                 &url,
                 &headers,
-                body,
+                body.clone(),
+                idempotent,
                 self.http_version,
                 &self.options.cancellation,
             )?;
@@ -507,7 +507,7 @@ impl<'a> Http<'a> {
                     .get(header::LOCATION)
                     .and_then(|v| v.to_str().ok())
                     .ok_or(Error::Protocol("invalid redirect Location"))?;
-                url = self.redirect(&url, location, &advertisement, request.is_some())?;
+                url = self.redirect(&url, location, &advertisement, is_post)?;
                 continue;
             }
             if status != 200 {
@@ -620,16 +620,19 @@ impl HttpAgent {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn send(
         &self,
         method: &str,
         url: &str,
         headers: &header::HeaderMap,
-        body: Option<&[u8]>,
+        body: Option<Arc<Vec<u8>>>,
+        idempotent: bool,
         version: HttpVersion,
         cancel: &Cancellation,
     ) -> Result<HttpResponse, Error> {
         cancel.check()?;
+        let global_deadline = std::time::Instant::now() + GLOBAL_TIMEOUT;
         let uri: Uri = url.parse().map_err(|_| Refusal::InvalidUrl)?;
         let is_https = uri.scheme_str() == Some("https");
         if is_https && version != HttpVersion::Http11 {
@@ -640,13 +643,14 @@ impl HttpAgent {
                         method,
                         &uri,
                         headers,
-                        body,
+                        body.clone(),
+                        idempotent,
                         USER_AGENT,
                         || platform_tls().map(|c| Arc::clone(&c.h2)),
                         cancel,
                         TIMEOUT,
                         READ_TIMEOUT,
-                        GLOBAL_TIMEOUT,
+                        global_deadline,
                     )?
                 }
                 Self::Specific {
@@ -656,12 +660,16 @@ impl HttpAgent {
                     method,
                     &uri,
                     headers,
-                    body,
+                    body.clone(),
+                    idempotent,
                     USER_AGENT,
                     || {
                         specific
                             .tls
-                            .get_or_init(|| h2::custom_tls(&specific.roots_der))
+                            .get_or_init(|| {
+                                TLS_INITS.fetch_add(1, Ordering::Relaxed);
+                                h2::custom_tls(&specific.roots_der)
+                            })
                             .as_ref()
                             .map(|c| Arc::clone(&c.h2))
                             .map_err(Clone::clone)
@@ -669,7 +677,7 @@ impl HttpAgent {
                     cancel,
                     TIMEOUT,
                     READ_TIMEOUT,
-                    GLOBAL_TIMEOUT,
+                    global_deadline,
                 )?,
                 Self::Specific { https: None, .. } => PoolOutcome::FallbackHttp11(None),
             };
@@ -683,12 +691,24 @@ impl HttpAgent {
                 }
                 PoolOutcome::FallbackHttp11(Some(preconnected)) => {
                     let oneshot = preconnected_agent(*preconnected);
-                    return send_via_ureq(&oneshot, method, url, headers, body);
+                    return send_via_ureq(
+                        &oneshot,
+                        method,
+                        url,
+                        headers,
+                        body.as_deref().map(Vec::as_slice),
+                    );
                 }
                 PoolOutcome::FallbackHttp11(None) => {}
             }
         }
-        send_via_ureq(self.get(), method, url, headers, body)
+        send_via_ureq(
+            self.get(),
+            method,
+            url,
+            headers,
+            body.as_deref().map(Vec::as_slice),
+        )
     }
 }
 
@@ -856,12 +876,29 @@ impl Connector<()> for SharedH1TlsConnector {
                 .map_err(ureq::Error::Rustls)?,
             TlsSource::Specific(specific) => specific
                 .tls
-                .get_or_init(|| h2::custom_tls(&specific.roots_der))
+                .get_or_init(|| {
+                    TLS_INITS.fetch_add(1, Ordering::Relaxed);
+                    h2::custom_tls(&specific.roots_der)
+                })
                 .as_ref()
                 .map(|c| Arc::clone(&c.h1))
                 .map_err(|err| ureq::Error::Rustls(err.clone()))?,
         };
-        match h2::dial_tls(host, port, cfg, TIMEOUT)? {
+        let timeout_budget = if details.timeout.after.is_not_happening() {
+            TIMEOUT
+        } else {
+            (*details.timeout.after).min(TIMEOUT)
+        };
+        if timeout_budget.is_zero() {
+            return Err(ureq::Error::Timeout(details.timeout.reason));
+        }
+        let deadline = std::time::Instant::now() + timeout_budget;
+        let dialed = if !details.addrs.is_empty() {
+            h2::dial_tls_addrs(host, &details.addrs, cfg, deadline)?
+        } else {
+            h2::dial_tls(host, port, cfg, deadline)?
+        };
+        match dialed {
             h2::DialedTls::Http11(stream) => Ok(Some(PreconnectedTlsTransport::new(stream))),
             h2::DialedTls::H2(tcp, tls) => Ok(Some(PreconnectedTlsTransport::new(
                 StreamOwned::new(tls, tcp),
