@@ -544,7 +544,13 @@ fn parse_apfs_result_codes(evidence: &str) -> Result<Vec<&str>> {
                 .strip_prefix("RESULT ")
                 .and_then(|rest| rest.split_once(' '))
             {
-                Some((code, _)) if !code.is_empty() => Ok(code),
+                Some((code, stderr_hex))
+                    if !code.is_empty()
+                        && stderr_hex.len().is_multiple_of(2)
+                        && stderr_hex.bytes().all(|byte| byte.is_ascii_hexdigit()) =>
+                {
+                    Ok(code)
+                }
                 _ => Err(format!("malformed RESULT line `{line}` in:\n{evidence}").into()),
             }
         })
@@ -634,6 +640,9 @@ RESULT 128
         "RESULT 1 657272\nRESULT 128 \nRESULT truncated\n",
         "RESULT 1 657272\nRESULT 128 \nRESULT\n",
         "RESULT 1 657272\nRESULT 128 \nRESULT\t1 657272\n",
+        "RESULT 1 zz\nRESULT 128 \n",
+        "RESULT 1 657272\nRESULT 128 f\n",
+        "RESULT 1 657272 extra\nRESULT 128 \n",
         "RESULT \n",
         "RESULT  657272\n",
     ] {

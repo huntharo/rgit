@@ -236,9 +236,11 @@ jobs:
         env:
           GIT_CONFIG_NOSYSTEM: "1"
           GIT_CONFIG_GLOBAL: ${{ runner.temp }}/rgit-empty-global-config
-      - name: Check macOS FFI lint rules
+      - name: Check macOS FFI and CLI test lint rules
         if: matrix.shard == 1
-        run: cargo +1.100.1 clippy -p rgit-fs-macos --all-targets --locked -- -D warnings
+        run: |
+          cargo +1.100.1 clippy -p rgit-fs-macos --all-targets --locked -- -D warnings
+          cargo +1.100.1 clippy -p rgit-cli --test cli_suite --locked -- -D warnings
 
   test-windows-shard:
     name: Windows tests (${{ needs.paths.outputs.windows_scope }} ${{ matrix.shard }}/${{ needs.paths.outputs.windows_shard_count }})
