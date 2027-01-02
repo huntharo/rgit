@@ -2197,9 +2197,10 @@ impl Checkout {
         if ids.len() >= 64 {
             hints.expect_long_walk();
         }
-        // Pack ordering consults the primary catalog only. Sorting all
-        // alternate misses by object ID destroys useful path locality.
-        if per_lane >= 512 && db.local_only() {
+        // Order bulk reads by physical (store, slot, offset) across primary
+        // and alternate packs when neither promisor fetches nor replacements
+        // can redirect lookups.
+        if per_lane >= 512 && db.can_order_by_pack() {
             ids.sort_unstable();
             ids.dedup();
             hints.order_by_pack(&mut ids, || Ok::<_, Error>(()))?;
