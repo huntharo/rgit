@@ -8,9 +8,11 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import stat
 import subprocess
 import sys
+import tempfile
 import unittest
 
 BUCKETS = (
@@ -55,11 +57,9 @@ GIT_COMPAT_OUT_OF_SCOPE_PATHS = frozenset({
     b"http-walker.c",
     b"walker.c",
     b"walker.h",
-    # Standalone servers, restricted login shell, and separate monorepo CLI
+    # Standalone servers and restricted login shell (rgit implements http-backend and scalar)
     b"daemon.c",
-    b"http-backend.c",
     b"shell.c",
-    b"scalar.c",
     # Mail, web, GUI tool launchers, deprecated/refused commands
     b"git-send-email.perl",
     b"imap-send.c",
@@ -84,6 +84,61 @@ GIT_COMPAT_OUT_OF_SCOPE_PATHS = frozenset({
     b"command-list.txt",
 })
 
+# C Git t/ tests and fixtures for out-of-scope / legacy tools (clean-room path rules only).
+GIT_OUT_OF_SCOPE_TEST_PATHS = frozenset({
+    b"t/lib-cvs.sh",
+    b"t/lib-gettext.sh",
+    b"t/lib-git-daemon.sh",
+    b"t/lib-git-p4.sh",
+    b"t/lib-git-svn.sh",
+    b"t/lib-gitweb.sh",
+    b"t/lib-perl.sh",
+    b"t/interop/i5500-git-daemon.sh",
+    b"t/t0200-gettext-basic.sh",
+    b"t/t0201-gettext-fallbacks.sh",
+    b"t/t0202-gettext-perl.sh",
+    b"t/t0203-gettext-setlocale-sanity.sh",
+    b"t/t0204-gettext-reencode-sanity.sh",
+    b"t/t5323-pack-redundant.sh",
+    b"t/t5540-http-push-webdav.sh",
+    b"t/t5550-http-fetch-dumb.sh",
+    b"t/t5570-git-daemon.sh",
+    b"t/t5801-remote-helpers.sh",
+    b"t/t5802-connect-helper.sh",
+    b"t/t5814-proto-disable-ext.sh",
+    b"t/t7003-filter-branch.sh",
+    b"t/t7008-filter-branch-null-sha1.sh",
+    b"t/t7609-mergetool--lib.sh",
+    b"t/t7610-mergetool.sh",
+    b"t/t7800-difftool.sh",
+    b"t/t9001-send-email.sh",
+    b"t/t9200-git-cvsexportcommit.sh",
+    b"t/t9850-shell.sh",
+    b"t/t9901-git-web--browse.sh",
+    b"t/t9902-completion.sh",
+    b"t/t9903-bash-prompt.sh",
+})
+GIT_OUT_OF_SCOPE_TEST_PREFIXES = (
+    b"t/git-svn/",
+    b"t/t5801/",
+    b"t/t91",
+    b"t/t94",
+    b"t/t95",
+    b"t/t96",
+    b"t/t97",
+    b"t/t980",
+    b"t/t981",
+    b"t/t982",
+    b"t/t983",
+)
+
+
+def is_git_out_of_scope_test(lower_path):
+    return (
+        lower_path in GIT_OUT_OF_SCOPE_TEST_PATHS
+        or lower_path.startswith(GIT_OUT_OF_SCOPE_TEST_PREFIXES)
+    )
+
 
 def is_lockfile(path):
     name = path.rsplit(b"/", 1)[-1].lower()
@@ -93,22 +148,27 @@ def is_lockfile(path):
 
 
 def bucket(path, profile):
-    parts = path.lower().split(b"/")
+    lower = path.lower()
+    parts = lower.split(b"/")
     root, name = parts[0], parts[-1]
     dirs = set(parts[:-1])
     if dirs & {b"vendor", b"vendored", b"third_party"} or (
         profile == "git" and (
             root in {b"git-gui", b"gitk-git", b"gitweb", b"contrib", b"subprojects",
                      b"sha1dc", b"ewah", b"xdiff"}
-            or path.lower().startswith((
+            or lower.startswith((
                 b"compat/nedmalloc/", b"compat/regex/", b"compat/poll/",
                 b"perl/fromcpan/", b"templates/hooks/",
             ))
         )
     ):
         return EXTRAS
+    if profile == "git" and root == b"t" and is_git_out_of_scope_test(lower):
+        return COMPAT_OUT_OF_SCOPE
     if dirs & {b"test", b"tests", b"fixtures", b"testdata", b"benches", b"fuzz", b"oss-fuzz",
-               b"formal", b"oracles"} or root in {b"t", b"gix-testtools"}:
+               b"formal", b"oracles"} or root in {b"t", b"gix-testtools"} or any(
+        d.endswith(b"_corpus") for d in dirs
+    ) or (profile in {"rgit", "gitoxide"} and name == b"tests.rs"):
         return TESTS
     if dirs & {b"documentation", b"doc", b"docs", b"man", b"manpages"} or name.endswith(
         (b".md", b".adoc", b".rst")
@@ -243,11 +303,408 @@ def parse_loccount(output):
             yield path.removeprefix(b"./"), int(sloc)
 
 
+def _is_cfg_test_attr(attr_body):
+    compact = re.sub(r"\s+", "", attr_body)
+    if compact == "cfg(test)":
+        return True
+    if compact.startswith("cfg(all(") and compact.endswith("))"):
+        inner = compact[len("cfg(all("):-2]
+        # Split top-level comma-separated predicates inside cfg(all(...)).
+        depth = 0
+        start = 0
+        for idx, ch in enumerate(inner):
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+            elif ch == "," and depth == 0:
+                if inner[start:idx] == "test":
+                    return True
+                start = idx + 1
+        return inner[start:] == "test"
+    return False
+
+
+def _scan_rust_tokens(text):
+    """Yield (line, kind, payload) skipping Rust comments, strings, and char literals."""
+    length = len(text)
+    i = 0
+    line = 0
+    while i < length:
+        ch = text[i]
+        if ch == "\n":
+            line += 1
+            i += 1
+            continue
+        if ch == "/" and i + 1 < length and text[i + 1] == "/":
+            nl = text.find("\n", i + 2)
+            if nl == -1:
+                break
+            i = nl + 1
+            line += 1
+            continue
+        if ch == "/" and i + 1 < length and text[i + 1] == "*":
+            depth = 1
+            i += 2
+            while i < length and depth > 0:
+                if text[i] == "\n":
+                    line += 1
+                    i += 1
+                elif text[i] == "/" and i + 1 < length and text[i + 1] == "*":
+                    depth += 1
+                    i += 2
+                elif text[i] == "*" and i + 1 < length and text[i + 1] == "/":
+                    depth -= 1
+                    i += 2
+                else:
+                    i += 1
+            continue
+        if ch in ("r", "b", "c") and (i == 0 or not (text[i - 1].isalnum() or text[i - 1] == "_")):
+            j = i + 1 if ch in ("b", "c") and i + 1 < length and text[i + 1] == "r" else i
+            if text[j] == "r":
+                k = j + 1
+                while k < length and text[k] == "#":
+                    k += 1
+                if k < length and text[k] == '"':
+                    closing = '"' + ("#" * (k - (j + 1)))
+                    end_pos = text.find(closing, k + 1)
+                    if end_pos == -1:
+                        break
+                    line += text[k + 1:end_pos].count("\n")
+                    i = end_pos + len(closing)
+                    continue
+        if ch == '"' or (
+            ch in ("b", "c")
+            and i + 1 < length
+            and text[i + 1] == '"'
+            and (i == 0 or not (text[i - 1].isalnum() or text[i - 1] == "_"))
+        ):
+            i += 1 if ch == '"' else 2
+            while i < length:
+                c2 = text[i]
+                if c2 == "\\":
+                    if i + 1 < length and text[i + 1] == "\n":
+                        line += 1
+                    i += 2
+                elif c2 == '"':
+                    i += 1
+                    break
+                else:
+                    if c2 == "\n":
+                        line += 1
+                    i += 1
+            continue
+        if ch == "'" or (
+            ch == "b"
+            and i + 1 < length
+            and text[i + 1] == "'"
+            and (i == 0 or not (text[i - 1].isalnum() or text[i - 1] == "_"))
+        ):
+            q = i + 1 if ch == "b" else i
+            if q + 2 < length and text[q + 1] == "\\":
+                q_end = q + 3
+                while q_end < length and text[q_end] not in ("'", "\n"):
+                    q_end += 1
+                if q_end < length and text[q_end] == "'":
+                    i = q_end + 1
+                    continue
+            elif q + 2 < length and text[q + 2] == "'" and text[q + 1] != "\n":
+                i = q + 3
+                continue
+            i += 1
+            continue
+        if ch == "#" and i + 1 < length and text[i + 1] in ("[", "!"):
+            is_inner = text[i + 1] == "!"
+            if is_inner and not (i + 2 < length and text[i + 2] == "["):
+                i += 1
+                continue
+            attr_line = line
+            j = i + (3 if is_inner else 2)
+            bracket = 1
+            while j < length and bracket > 0:
+                if text[j] == "[":
+                    bracket += 1
+                elif text[j] == "]":
+                    bracket -= 1
+                elif text[j] == "\n":
+                    line += 1
+                j += 1
+            body = text[i + (3 if is_inner else 2):j - 1]
+            if _is_cfg_test_attr(body):
+                yield (attr_line, "INNER_CFG_TEST" if is_inner else "CFG_TEST", j)
+            i = j
+            continue
+        if ch in ("{", "}", ";"):
+            yield (line, ch, i)
+        i += 1
+
+
+def rust_cfg_test_line_mask(text):
+    """Return a per-line boolean mask of Rust #[cfg(test)] items."""
+    lines = text.splitlines()
+    n = len(lines)
+    if "cfg(" not in text or "test" not in text:
+        return [False] * n
+    events = list(_scan_rust_tokens(text))
+    if any(kind == "INNER_CFG_TEST" for _, kind, _ in events):
+        return [True] * n
+    mask = [False] * n
+    idx = 0
+    ev_len = len(events)
+    while idx < ev_len:
+        ev_line, tok, _ = events[idx]
+        if tok != "CFG_TEST":
+            idx += 1
+            continue
+        depth = 0
+        saw_brace = False
+        end_line = ev_line
+        j = idx + 1
+        while j < ev_len:
+            l2, t2, _ = events[j]
+            if t2 == "CFG_TEST" and not saw_brace and depth == 0:
+                j += 1
+                continue
+            if t2 == "{":
+                depth += 1
+                saw_brace = True
+            elif t2 == "}":
+                depth -= 1
+                if saw_brace and depth == 0:
+                    end_line = l2
+                    j += 1
+                    break
+            elif t2 == ";" and depth == 0 and not saw_brace:
+                end_line = l2
+                j += 1
+                break
+            j += 1
+        else:
+            idx += 1
+            continue
+        for ln in range(ev_line, min(end_line + 1, n)):
+            mask[ln] = True
+        idx = j
+    return mask
+
+
+def _resolve_rust_mod_candidates(parent_path, mod_name):
+    stem = parent_path.stem
+    parent = parent_path.parent
+    if stem in {"lib", "main", "mod"}:
+        return (parent / f"{mod_name}.rs", parent / mod_name / "mod.rs")
+    return (parent / stem / f"{mod_name}.rs", parent / stem / mod_name / "mod.rs")
+
+
+_MOD_DECL_RE = re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+([A-Za-z_][A-Za-z0-9_]*)\s*;")
+
+
+def discover_rust_cfg_test_files(repo, paths, profile):
+    """Find standalone Rust source files in PRODUCT gated by #[cfg(test)] / #![cfg(test)]."""
+    if profile not in {"rgit", "gitoxide"}:
+        return set()
+    prod_rs = {
+        path for path in paths
+        if path.endswith(b".rs") and bucket(path, profile) == PRODUCT
+    }
+    if not prod_rs:
+        return set()
+    test_only = set()
+    queue = []
+    for path in sorted(prod_rs):
+        local = repo / os.fsdecode(path)
+        try:
+            text = local.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        if "cfg(" not in text or "test" not in text:
+            continue
+        lines = text.splitlines()
+        events = list(_scan_rust_tokens(text))
+        if any(kind == "INNER_CFG_TEST" for _, kind, _ in events):
+            test_only.add(path)
+            queue.append(path)
+            continue
+        for idx, (ev_line, kind, _) in enumerate(events):
+            if kind != "CFG_TEST":
+                continue
+            # Look for an immediate `mod <name>;` declaration following #[cfg(test)].
+            next_semi = None
+            for l2, k2, _ in events[idx + 1:]:
+                if k2 == "CFG_TEST":
+                    continue
+                if k2 == ";":
+                    next_semi = l2
+                break
+            if next_semi is None or next_semi - ev_line > 6:
+                continue
+            snippet = "\n".join(lines[ev_line + 1:next_semi + 1])
+            # Strip intervening outer attributes and comments.
+            cleaned = re.sub(r"//.*", "", snippet)
+            cleaned = re.sub(r"#\[[^\]]*\]", "", cleaned)
+            match = _MOD_DECL_RE.match(cleaned)
+            if not match:
+                continue
+            for cand in _resolve_rust_mod_candidates(Path(os.fsdecode(path)), match.group(1)):
+                cand_b = os.fsencode(cand.as_posix())
+                if cand_b in prod_rs and cand_b not in test_only:
+                    test_only.add(cand_b)
+                    queue.append(cand_b)
+
+    # Transitively include submodules declared inside test-only module files.
+    while queue:
+        cur = queue.pop()
+        local = repo / os.fsdecode(cur)
+        try:
+            text = local.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        for match in re.finditer(r"(?m)^\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+([A-Za-z_][A-Za-z0-9_]*)\s*;", text):
+            for cand in _resolve_rust_mod_candidates(Path(os.fsdecode(cur)), match.group(1)):
+                cand_b = os.fsencode(cand.as_posix())
+                if cand_b in prod_rs and cand_b not in test_only:
+                    test_only.add(cand_b)
+                    queue.append(cand_b)
+    return test_only
+
+
+def _count_rust_sloc_by_mask(text, mask):
+    """Count non-blank non-comment Rust SLOC split by per-line mask, matching loccount."""
+    prod_sloc = 0
+    test_sloc = 0
+    n_lines = len(mask)
+    depth = 0
+    i = 0
+    length = len(text)
+    line = 0
+    has_code = False
+
+    def finish_line():
+        nonlocal prod_sloc, test_sloc, has_code
+        if has_code:
+            if line < n_lines and mask[line]:
+                test_sloc += 1
+            else:
+                prod_sloc += 1
+            has_code = False
+
+    while i < length:
+        ch = text[i]
+        if ch == "\n":
+            finish_line()
+            line += 1
+            i += 1
+            continue
+        if depth > 0:
+            if ch == "/" and i + 1 < length and text[i + 1] == "*":
+                depth += 1
+                i += 2
+            elif ch == "*" and i + 1 < length and text[i + 1] == "/":
+                depth -= 1
+                i += 2
+            else:
+                i += 1
+            continue
+        if ch in (" ", "\t", "\r"):
+            i += 1
+            continue
+        if ch == "/" and i + 1 < length and text[i + 1] == "/":
+            nl = text.find("\n", i + 2)
+            if nl == -1:
+                break
+            i = nl
+            continue
+        if ch == "/" and i + 1 < length and text[i + 1] == "*":
+            depth = 1
+            i += 2
+            continue
+        # Raw string literal: track newlines without counting blank lines inside it.
+        if ch in ("r", "b", "c") and (i == 0 or not (text[i - 1].isalnum() or text[i - 1] == "_")):
+            j = i + 1 if ch in ("b", "c") and i + 1 < length and text[i + 1] == "r" else i
+            if text[j] == "r":
+                k = j + 1
+                while k < length and text[k] == "#":
+                    k += 1
+                if k < length and text[k] == '"':
+                    has_code = True
+                    closing = '"' + ("#" * (k - (j + 1)))
+                    end_pos = text.find(closing, k + 1)
+                    if end_pos == -1:
+                        end_pos = length
+                    pos = k + 1
+                    while pos < end_pos:
+                        c2 = text[pos]
+                        if c2 == "\n":
+                            finish_line()
+                            line += 1
+                        elif c2 not in (" ", "\t", "\r"):
+                            has_code = True
+                        pos += 1
+                    if end_pos < length:
+                        has_code = True
+                        i = end_pos + len(closing)
+                    else:
+                        i = length
+                    continue
+        if ch == '"' or (
+            ch in ("b", "c")
+            and i + 1 < length
+            and text[i + 1] == '"'
+            and (i == 0 or not (text[i - 1].isalnum() or text[i - 1] == "_"))
+        ):
+            has_code = True
+            i += 1 if ch == '"' else 2
+            while i < length:
+                c2 = text[i]
+                if c2 == "\\":
+                    if i + 1 < length and text[i + 1] == "\n":
+                        finish_line()
+                        line += 1
+                    else:
+                        has_code = True
+                    i += 2
+                elif c2 == '"':
+                    has_code = True
+                    i += 1
+                    break
+                elif c2 == "\n":
+                    finish_line()
+                    line += 1
+                    i += 1
+                else:
+                    if c2 not in (" ", "\t", "\r"):
+                        has_code = True
+                    i += 1
+            continue
+        has_code = True
+        i += 1
+    finish_line()
+    return prod_sloc, test_sloc
+
+
+def split_rust_product_test_sloc(text, total_sloc):
+    """Split a Rust file's loccount SLOC into (product_sloc, inline_test_sloc)."""
+    mask = rust_cfg_test_line_mask(text)
+    if not any(mask):
+        return total_sloc, 0
+    if all(mask):
+        return 0, total_sloc
+    prod_cnt, test_cnt = _count_rust_sloc_by_mask(text, mask)
+    measured = prod_cnt + test_cnt
+    if measured == 0:
+        return total_sloc, 0
+    if measured == total_sloc:
+        return prod_cnt, test_cnt
+    test_adj = min(total_sloc, max(0, round(total_sloc * test_cnt / measured)))
+    return total_sloc - test_adj, test_adj
+
+
 def loc(repo, loccount, paths, skipped, profile):
     counts = Counter()
     sloc = Counter()
     seen = set()
     diagnostics = []
+    cfg_test_files = discover_rust_cfg_test_files(repo, paths, profile)
     if paths:
         # One invocation keeps content deduplication global across buckets.
         args = ["./" + os.fsdecode(path) for path in sorted(paths)]
@@ -258,9 +715,15 @@ def loc(repo, loccount, paths, skipped, profile):
             if path not in paths or path in seen:
                 raise ValueError(f"unexpected loccount path {os.fsdecode(path)!r}")
             seen.add(path)
-            label = bucket(path, profile)
+            label = TESTS if path in cfg_test_files else bucket(path, profile)
             counts[label] += 1
-            sloc[label] += lines
+            if label == PRODUCT and profile in {"rgit", "gitoxide"} and path.endswith(b".rs"):
+                text = (repo / os.fsdecode(path)).read_text(encoding="utf-8", errors="replace")
+                prod_lines, inline_test_lines = split_rust_product_test_sloc(text, lines)
+                sloc[PRODUCT] += prod_lines
+                sloc[TESTS] += inline_test_lines
+            else:
+                sloc[label] += lines
     skipped["no loccount row"].extend(sorted(paths - seen))
     return counts, sloc, diagnostics
 
@@ -378,6 +841,8 @@ class SelfTest(unittest.TestCase):
         cases = [
             ("git", b"builtin/add.c", PRODUCT),
             ("git", b"builtin/bugreport.c", PRODUCT),
+            ("git", b"http-backend.c", PRODUCT),
+            ("git", b"scalar.c", PRODUCT),
             ("git", b"compat/mingw.c", COMPAT_OUT_OF_SCOPE),
             ("git", b"compat/regex/regex.c", EXTRAS),
             ("git", b"perl/Git/SVN.pm", COMPAT_OUT_OF_SCOPE),
@@ -388,15 +853,29 @@ class SelfTest(unittest.TestCase):
             ("git", b"http-push.c", COMPAT_OUT_OF_SCOPE),
             ("git", b"src/loose.rs", COMPAT_OUT_OF_SCOPE),
             ("git", b"t/helper/test-run.c", TESTS),
+            ("git", b"t/t5561-http-backend.sh", TESTS),
+            ("git", b"t/t9002-column.sh", TESTS),
+            ("git", b"t/t9210-scalar.sh", TESTS),
+            ("git", b"t/t9904-url-parse.sh", TESTS),
+            ("git", b"t/t9001-send-email.sh", COMPAT_OUT_OF_SCOPE),
+            ("git", b"t/t9100-git-svn-basic.sh", COMPAT_OUT_OF_SCOPE),
+            ("git", b"t/t9110/dump", COMPAT_OUT_OF_SCOPE),
+            ("git", b"t/lib-git-svn.sh", COMPAT_OUT_OF_SCOPE),
+            ("git", b"t/t9800-git-p4-basic.sh", COMPAT_OUT_OF_SCOPE),
+            ("git", b"t/t9902-completion.sh", COMPAT_OUT_OF_SCOPE),
+            ("git", b"t/t5550-http-fetch-dumb.sh", COMPAT_OUT_OF_SCOPE),
             ("git", b"Documentation/git.txt", DOCS),
             ("git", b"po/de.po", BUILD),
             ("git", b"contrib/tests/README.md", EXTRAS),
             ("gitoxide", b"gix-ref/src/store.rs", PRODUCT),
+            ("gitoxide", b"gix-ref/src/store/tests.rs", TESTS),
             ("gitoxide", b"gix-ref/tests/fixtures/README.md", TESTS),
             ("gitoxide", b"gix-testtools/src/lib.rs", TESTS),
             ("gitoxide", b"gix-ref/Cargo.toml", BUILD),
             ("gitoxide", b"gix/examples/demo.rs", EXTRAS),
             ("rgit", b"crates/rgit-core/src/write/lock.rs", PRODUCT),
+            ("rgit", b"crates/rgit-core/src/pathspec/tests.rs", TESTS),
+            ("rgit", b"crates/rgit-core/src/diff_options/funcname_corpus/rust.txt", TESTS),
             ("rgit", b"formal/spec/RgitSpec/PathSafety.lean", TESTS),
             ("rgit", b"scripts/loc-report.py", BUILD),
         ]
@@ -407,6 +886,54 @@ class SelfTest(unittest.TestCase):
         self.assertTrue(is_lockfile(b"crates/demo/Cargo.lock"))
         self.assertTrue(is_lockfile(b"demo/package-lock.json"))
         self.assertFalse(is_lockfile(b"crates/rgit-core/src/write/lock.rs"))
+
+    def test_rust_cfg_test_split(self):
+        sample = (
+            "pub fn add(a: i32, b: i32) -> i32 {\n"
+            "    let _s = r#\" } not a close \"#;\n"
+            "    /* nested /* } */ comment */\n"
+            "    a + b\n"
+            "}\n"
+            "\n"
+            "#[cfg(any(test, feature = \"failpoints\"))]\n"
+            "pub fn failpoint_hook() {}\n"
+            "\n"
+            "#[cfg(test)]\n"
+            "mod tests {\n"
+            "    use super::*;\n"
+            "    #[test]\n"
+            "    fn works() {\n"
+            "        assert_eq!(add(1, 2), 3);\n"
+            "    }\n"
+            "}\n"
+            "\n"
+            "#[cfg(all(test, unix))]\n"
+            "fn unix_helper() {}\n"
+        )
+        prod, inline = split_rust_product_test_sloc(sample, 16)
+        self.assertEqual((prod, inline), (6, 10))
+        self.assertEqual(split_rust_product_test_sloc("#![cfg(test)]\nfn only_test() {}\n", 2), (0, 2))
+
+    def test_discover_rust_cfg_test_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "crates/rgit-core/src/m"
+            (src / "sim").mkdir(parents=True)
+            (src / "mod.rs").write_text("#[cfg(test)]\nmod sim;\nmod prod;\n", encoding="utf-8")
+            (src / "prod.rs").write_text("pub fn ok() {}\n", encoding="utf-8")
+            (src / "sim/mod.rs").write_text("mod helper;\n", encoding="utf-8")
+            (src / "sim/helper.rs").write_text("pub fn run() {}\n", encoding="utf-8")
+            paths = {
+                b"crates/rgit-core/src/m/mod.rs",
+                b"crates/rgit-core/src/m/prod.rs",
+                b"crates/rgit-core/src/m/sim/mod.rs",
+                b"crates/rgit-core/src/m/sim/helper.rs",
+            }
+            found = discover_rust_cfg_test_files(root, paths, "rgit")
+            self.assertEqual(found, {
+                b"crates/rgit-core/src/m/sim/mod.rs",
+                b"crates/rgit-core/src/m/sim/helper.rs",
+            })
 
     def test_loccount_colons(self):
         output = b"./src/a:b:c.rs:Rust:21:13\n./docs/note.md:Markdown:4:0\n"

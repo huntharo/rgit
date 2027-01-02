@@ -15,7 +15,7 @@ import unittest
 SCRIPT_PATH = Path(__file__).resolve()
 REPO_ROOT = SCRIPT_PATH.parents[4]
 LOC_REPORT_PATH = REPO_ROOT / "scripts" / "loc-report.py"
-CACHE_SCHEMA_VERSION = 2
+CACHE_SCHEMA_VERSION = 3
 
 
 def _load_loc_report():
@@ -64,8 +64,12 @@ def count_loc_detailed(repo, loccount, paths, skipped, profile):
     lang_files = Counter()
     lang_sloc = Counter()
     crate_stats = defaultdict(lambda: {"src": 0, "tests_other": 0, "files": 0})
+    inline_test_sloc = 0
+    src_test_file_sloc = 0
+    src_test_files = 0
     seen = set()
     diagnostics = []
+    cfg_test_files = LR.discover_rust_cfg_test_files(repo, paths, profile)
 
     if paths:
         args = ["./" + os.fsdecode(path) for path in sorted(paths)]
@@ -84,19 +88,61 @@ def count_loc_detailed(repo, loccount, paths, skipped, profile):
             if path not in paths or path in seen:
                 raise ValueError(f"unexpected loccount path {os.fsdecode(path)!r}")
             seen.add(path)
-            label = LR.bucket(path, profile)
+            is_cfg_test_file = path in cfg_test_files
+            label = LR.TESTS if is_cfg_test_file else LR.bucket(path, profile)
             bucket_files[label] += 1
-            bucket_sloc[label] += lines
             lang_files[lang] += 1
             lang_sloc[lang] += lines
+
+            prod_lines = lines
+            inline_lines = 0
+            if label == LR.PRODUCT and profile in {"rgit", "gitoxide"} and path.endswith(b".rs"):
+                text = (repo / os.fsdecode(path)).read_text(encoding="utf-8", errors="replace")
+                prod_lines, inline_lines = LR.split_rust_product_test_sloc(text, lines)
+                bucket_sloc[LR.PRODUCT] += prod_lines
+                bucket_sloc[LR.TESTS] += inline_lines
+                inline_test_sloc += inline_lines
+            else:
+                bucket_sloc[label] += lines
+                if label == LR.TESTS and profile in {"rgit", "gitoxide"}:
+                    parts = path.lower().split(b"/")
+                    in_prod_src = (
+                        is_cfg_test_file
+                        or (profile == "rgit" and len(parts) > 3 and parts[0] == b"crates" and parts[2] == b"src")
+                        or (
+                            profile == "gitoxide"
+                            and parts[0] != b"gix-testtools"
+                            and (
+                                parts[0] == b"src"
+                                or (
+                                    (parts[0].startswith(b"gix-") or parts[0] in {b"gix", b"gitoxide-core"})
+                                    and len(parts) > 2
+                                    and parts[1] == b"src"
+                                )
+                            )
+                        )
+                    )
+                    if in_prod_src:
+                        src_test_file_sloc += lines
+                        src_test_files += 1
+
             if profile == "rgit":
                 area, kind = classify_rgit_area(path)
                 if area is not None:
-                    crate_stats[area][kind] += lines
                     crate_stats[area]["files"] += 1
+                    if kind == "src" and label == LR.PRODUCT:
+                        crate_stats[area]["src"] += prod_lines
+                        crate_stats[area]["tests_other"] += inline_lines
+                    else:
+                        crate_stats[area]["tests_other"] += lines
 
     skipped["no loccount row"].extend(sorted(paths - seen))
-    return bucket_files, bucket_sloc, lang_files, lang_sloc, dict(crate_stats), diagnostics
+    src_test_breakdown = {
+        "inline_cfg_test_sloc": inline_test_sloc,
+        "src_test_file_sloc": src_test_file_sloc,
+        "src_test_files": src_test_files,
+    }
+    return bucket_files, bucket_sloc, lang_files, lang_sloc, dict(crate_stats), src_test_breakdown, diagnostics
 
 
 def detect_profile(index):
@@ -159,9 +205,15 @@ def measure_repo(repo, loccount, loccount_version, list_skipped, cache_dir, use_
 
     paths, skipped = LR.countable_paths(repo, index)
     profile = detect_profile(index)
-    bucket_files, bucket_sloc, lang_files, lang_sloc, crate_stats, diagnostics = count_loc_detailed(
-        repo, loccount, paths, skipped, profile
-    )
+    (
+        bucket_files,
+        bucket_sloc,
+        lang_files,
+        lang_sloc,
+        crate_stats,
+        src_test_breakdown,
+        diagnostics,
+    ) = count_loc_detailed(repo, loccount, paths, skipped, profile)
     commit_time = LR.git(
         repo,
         "log",
@@ -201,6 +253,7 @@ def measure_repo(repo, loccount, loccount_version, list_skipped, cache_dir, use_
         },
         "total": {"files": bucket_files.total(), "sloc": bucket_sloc.total()},
         "test_to_product_ratio": ratio,
+        "src_test_breakdown": src_test_breakdown,
         "languages": [
             {"language": lang, "files": lang_files[lang], "sloc": sloc}
             for lang, sloc in sorted(lang_sloc.items(), key=lambda kv: (-kv[1], kv[0]))
@@ -335,7 +388,7 @@ def render_markdown(snapshot):
         if r["profile"] == "rgit" and r["crates"]:
             lines.append("### Crate / Area Breakdown (`rgit`)")
             lines.append("")
-            lines.append("| Crate / Area | Files | `src` SLOC | `tests` / other SLOC | Total |")
+            lines.append("| Crate / Area | Files | `src` (prod) SLOC | `tests` / other SLOC | Total |")
             lines.append("| --- | ---: | ---: | ---: | ---: |")
             for area, stats in sorted(r["crates"].items(), key=lambda kv: (-kv[1]["total"], kv[0])):
                 lines.append(
@@ -343,6 +396,15 @@ def render_markdown(snapshot):
                     f"{stats['tests_other']:,} | {stats['total']:,} |"
                 )
             lines.append("")
+
+        stb = r.get("src_test_breakdown") or {}
+        if stb.get("inline_cfg_test_sloc") or stb.get("src_test_file_sloc"):
+            lines.append(
+                f"- **Reclassified from `src/` to `Tests & Oracles`:** "
+                f"inline `#[cfg(test)]` `{stb.get('inline_cfg_test_sloc', 0):,}` SLOC · "
+                f"standalone `src/` test/corpus files `{stb.get('src_test_file_sloc', 0):,}` SLOC "
+                f"({stb.get('src_test_files', 0):,} files)"
+            )
 
         if r["languages"]:
             top_langs = r["languages"][:10]
