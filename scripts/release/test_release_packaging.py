@@ -186,9 +186,8 @@ class LinuxPackagingTests(unittest.TestCase):
                 self.assertEqual(members["rgit-0.1.0-x86_64-unknown-linux-gnu/rgit"].mode, 0o755)
                 self.assertEqual(members["rgit-0.1.0-x86_64-unknown-linux-gnu/LICENSE-MIT"].mode, 0o644)
 
-            # Content extracted from both archives matches byte-for-byte.
-            with tarfile.open(tar_a, "r:gz") as a, tarfile.open(tar_b, "r:gz") as b:
-                self.assertEqual([m.name for m in a.getmembers()], [m.name for m in b.getmembers()])
+            # Both .tar.gz archives must be byte-for-byte identical (zero gzip mtime).
+            self.assertEqual(tar_a.read_bytes(), tar_b.read_bytes())
 
 
 class ManifestGenerationTests(unittest.TestCase):

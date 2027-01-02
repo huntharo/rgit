@@ -10,6 +10,7 @@ Arch/Omarchy pacman packages for x86_64 and aarch64.
 from __future__ import annotations
 
 import argparse
+import gzip
 import hashlib
 import json
 import os
@@ -235,29 +236,30 @@ def build_tarball(
         if not src.is_file():
             raise FileNotFoundError(f"Required package input missing: {src}")
 
-    with tarfile.open(tarball_path, "w:gz", format=tarfile.GNU_FORMAT) as archive:
-        dir_info = tarfile.TarInfo(name=stem)
-        dir_info.type = tarfile.DIRTYPE
-        dir_info.mode = 0o755
-        dir_info.uid = 0
-        dir_info.gid = 0
-        dir_info.uname = "root"
-        dir_info.gname = "root"
-        dir_info.mtime = 0
-        archive.addfile(dir_info)
+    with tarball_path.open("wb") as raw_out:
+        with gzip.GzipFile(filename="", mode="wb", fileobj=raw_out, mtime=0) as gz_out:
+            with tarfile.open(fileobj=gz_out, mode="w", format=tarfile.GNU_FORMAT) as archive:
+                dir_info = tarfile.TarInfo(name=stem)
+                dir_info.type = tarfile.DIRTYPE
+                dir_info.mode = 0o755
+                dir_info.uid = 0
+                dir_info.gid = 0
+                dir_info.uname = "root"
+                dir_info.gname = "root"
+                dir_info.mtime = 0
+                archive.addfile(dir_info)
 
-        for src, arcname, mode in entries:
-            data = src.read_bytes()
-            info = tarfile.TarInfo(name=arcname)
-            info.size = len(data)
-            info.mode = mode
-            info.uid = 0
-            info.gid = 0
-            info.uname = "root"
-            info.gname = "root"
-            info.mtime = 0
-            with src.open("rb") as stream:
-                archive.addfile(info, fileobj=stream)
+                for src, arcname, mode in entries:
+                    info = tarfile.TarInfo(name=arcname)
+                    info.size = src.stat().st_size
+                    info.mode = mode
+                    info.uid = 0
+                    info.gid = 0
+                    info.uname = "root"
+                    info.gname = "root"
+                    info.mtime = 0
+                    with src.open("rb") as stream:
+                        archive.addfile(info, fileobj=stream)
     return tarball_path
 
 
