@@ -25,6 +25,7 @@ mod fsync_policy_audit;
 mod g1_reftable;
 mod grep_syscall_perf;
 mod hotpath_graph_blame_fsck_perf;
+mod http_congestion_control;
 mod init_add;
 mod init_add_failpoints;
 mod merge_identity_gating;
