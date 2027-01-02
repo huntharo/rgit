@@ -56,6 +56,7 @@ pub(crate) struct PointMidx {
     clock_hand: usize,
     page_cap: usize,
     probe_buf: Vec<u8>,
+    probe_range: Option<(usize, usize)>,
     page_reads: usize,
     prefix_hint: Option<(usize, usize)>,
     promote_len: usize,
@@ -231,6 +232,7 @@ impl PointMidx {
             clock_hand: 0,
             page_cap: MAX_PAGES,
             probe_buf: Vec::new(),
+            probe_range: None,
             page_reads: 0,
             prefix_hint: None,
             promote_len: 0,
@@ -245,6 +247,7 @@ impl PointMidx {
         self.page_used.clear();
         self.clock_hand = 0;
         self.probe_buf = Vec::new();
+        self.probe_range = None;
     }
 
     pub(in crate::store) fn is_handle_open(&self) -> bool {
@@ -300,6 +303,7 @@ impl PointMidx {
             clock_hand: 0,
             page_cap,
             probe_buf: Vec::new(),
+            probe_range: None,
             page_reads: 0,
             prefix_hint: None,
             promote_len: 0,
@@ -390,6 +394,7 @@ impl PointMidx {
         self.page_used.clear();
         self.clock_hand = 0;
         self.probe_buf = Vec::new();
+        self.probe_range = None;
         self.promote_len = 0;
         Ok(())
     }
@@ -435,6 +440,9 @@ impl PointMidx {
             }
         };
         let old_key = self.pages[victim].0;
+        self.page_index.remove(&old_key);
+        self.pages[victim].0 = u64::MAX;
+        self.page_used[victim] = false;
         let mut data = std::mem::take(&mut self.pages[victim].1);
         data.resize(byte_len, 0);
         let file = self
@@ -442,10 +450,10 @@ impl PointMidx {
             .as_mut()
             .ok_or(Error::Malformed("multi-pack-index file handle"))?;
         if let Err(err) = file_read_exact_at(file, &mut data, at) {
+            data.clear();
             self.pages[victim].1 = data;
             return Err(err.into());
         }
-        self.page_index.remove(&old_key);
         self.pages[victim] = (at, data);
         self.page_used[victim] = true;
         self.page_index.insert(at, victim);
@@ -549,6 +557,31 @@ impl PointMidx {
             let page = estimate - estimate % rows;
             let page_at = self.oidl_start + page as u64 * width as u64;
             if hi - lo >= 1024 && !self.page_index.contains_key(&page_at) {
+                if let Some((p_start, p_end)) = self.probe_range
+                    && p_start >= lo
+                    && p_end <= hi
+                    && p_end > p_start
+                {
+                    let p_len = (p_end - p_start) * width;
+                    if self.probe_buf.len() >= p_len {
+                        let first_k = &self.probe_buf[..width];
+                        let last_k = &self.probe_buf[p_len - width..p_len];
+                        if bytes >= first_k && bytes <= last_k {
+                            let (mut l, mut r) = (p_start, p_end);
+                            while l < r {
+                                let mid = l + (r - l) / 2;
+                                if &self.probe_buf[(mid - p_start) * width..][..width] < bytes {
+                                    l = mid + 1;
+                                } else {
+                                    r = mid;
+                                }
+                            }
+                            let matched = l < p_end
+                                && &self.probe_buf[(l - p_start) * width..][..width] == bytes;
+                            return Ok((l, Some(matched)));
+                        }
+                    }
+                }
                 if self.promote_len != 0 && self.page_reads >= self.promote_threshold() {
                     self.promote()?;
                     if let Some(resident) = &self.resident {
@@ -580,6 +613,7 @@ impl PointMidx {
                     .file
                     .as_mut()
                     .ok_or(Error::Malformed("multi-pack-index file handle"))?;
+                self.probe_range = None;
                 file_read_exact_at(
                     file,
                     &mut self.probe_buf[..byte_len],
@@ -587,6 +621,7 @@ impl PointMidx {
                 )?;
                 self.page_reads += 1;
                 let w_end = w_start + win_rows;
+                self.probe_range = Some((w_start, w_end));
                 let first_k = &self.probe_buf[..width];
                 let last_k = &self.probe_buf[(win_rows - 1) * width..byte_len];
                 if bytes <= first_k {
@@ -628,6 +663,7 @@ impl PointMidx {
                         .file
                         .as_mut()
                         .ok_or(Error::Malformed("multi-pack-index file handle"))?;
+                    self.probe_range = None;
                     file_read_exact_at(
                         file,
                         &mut self.probe_buf[..bl],
@@ -635,6 +671,7 @@ impl PointMidx {
                     )?;
                     self.page_reads += 1;
                     let we = ws + win_rows;
+                    self.probe_range = Some((ws, we));
                     let fk = &self.probe_buf[..width];
                     let lk = &self.probe_buf[(win_rows - 1) * width..bl];
                     if bytes <= fk {
@@ -2422,6 +2459,103 @@ mod tests {
             midx.ensure_open(),
             Err(Error::Checksum("multi-pack-index chain"))
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn point_midx_large_bucket_centered_probe_scaling_and_repeat_cache()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let hash = HashKind::Sha1;
+        let width = hash.byte_len();
+        let p0 = format!("pack-{}.idx", "55".repeat(width));
+        let mut pnam = p0.as_bytes().to_vec();
+        pnam.push(0);
+        while pnam.len() % 4 != 0 {
+            pnam.push(0);
+        }
+        let mut hit_reads = Vec::new();
+        let mut miss_reads = Vec::new();
+        for &n in &[1536usize, 3072, 6144] {
+            let dir = tempfile::tempdir()?;
+            let path = dir.path().join("multi-pack-index");
+            let table_end = 12u64 + 5 * 12;
+            let pnam_start = table_end;
+            let oidf_start = pnam_start + pnam.len() as u64;
+            let oidl_start = oidf_start + FANOUT_SIZE as u64;
+            let ooff_start = oidl_start + (n * width) as u64;
+            let body_len = ooff_start + (n * 8) as u64;
+            let mut raw = Vec::with_capacity(body_len as usize + width);
+            raw.extend_from_slice(b"MIDX");
+            raw.extend_from_slice(&[1, 1, 4, 0]);
+            raw.extend_from_slice(&1u32.to_be_bytes());
+            for (tag, off) in [
+                (b"PNAM", pnam_start),
+                (b"OIDF", oidf_start),
+                (b"OIDL", oidl_start),
+                (b"OOFF", ooff_start),
+                (b"\0\0\0\0", body_len),
+            ] {
+                raw.extend_from_slice(tag);
+                raw.extend_from_slice(&off.to_be_bytes());
+            }
+            raw.extend_from_slice(&pnam);
+            for _ in 0..256 {
+                raw.extend_from_slice(&(n as u32).to_be_bytes());
+            }
+            let mut oids = Vec::with_capacity(n);
+            for i in 0..n {
+                let mut oid_raw = [0u8; 20];
+                oid_raw[0] = 0x00;
+                let frac = ((i as u64) * (u32::MAX as u64)) / (n as u64);
+                oid_raw[1..5].copy_from_slice(&(frac as u32).to_be_bytes());
+                oid_raw[19] = 0x02;
+                let oid = Oid::from_bytes(hash, &oid_raw).map_err(Error::from)?;
+                raw.extend_from_slice(oid.as_bytes());
+                oids.push(oid);
+            }
+            for i in 0..n {
+                raw.extend_from_slice(&0u32.to_be_bytes());
+                raw.extend_from_slice(&((128 + i * 16) as u32).to_be_bytes());
+            }
+            raw.resize(raw.len() + width, 0);
+            std::fs::write(&path, &raw)?;
+
+            let anchor = Anchor::open(dir.path(), crate::fsx::Root::CommonDir)?;
+            let mut budget = MAX_POSITIONAL_INDEX_BYTES;
+            let mut midx =
+                PointMidx::open(&anchor, b"multi-pack-index", hash, 16, None, &mut budget)?;
+            let target = oids[n / 2];
+            assert!(midx.contains(target)?);
+            let after_first_hit = midx.page_reads;
+            assert!(
+                after_first_hit <= 2,
+                "n={n}: PointMidx centered probe hit should take <=2 reads, got {after_first_hit}"
+            );
+            for _ in 0..16 {
+                assert!(midx.contains(target)?);
+            }
+            assert_eq!(
+                midx.page_reads, after_first_hit,
+                "n={n}: repeated PointMidx centered-probe lookup must not re-read from disk"
+            );
+            hit_reads.push(after_first_hit);
+
+            let mut miss_raw = oids[n / 3].as_bytes().to_vec();
+            miss_raw[19] = 0x03;
+            let miss_oid = Oid::from_bytes(hash, &miss_raw).map_err(Error::from)?;
+            let before_miss = midx.page_reads;
+            assert!(!midx.contains(miss_oid)?);
+            let delta = midx.page_reads - before_miss;
+            assert!(
+                delta <= 3,
+                "n={n}: PointMidx centered probe miss should take <=3 reads, got {delta}"
+            );
+            miss_reads.push(delta);
+        }
+        assert!(
+            hit_reads[2] <= hit_reads[0] + 2 && miss_reads[2] <= miss_reads[0] + 2,
+            "PointMidx large-bucket centered probes scaled super-logarithmically: hits={hit_reads:?} misses={miss_reads:?}"
+        );
         Ok(())
     }
 }

@@ -639,10 +639,14 @@ impl SharedTrees {
         }
     }
 
+    const LOCAL_MAX_BYTES: usize = 8 * 1024 * 1024;
+    const MAX_CACHEABLE_BYTES: usize = 2 * 1024 * 1024;
+
     fn get(
         &self,
         id: crate::ObjectId,
         local: &mut crate::inspection::IdMap<std::sync::Arc<Vec<u8>>>,
+        local_bytes: &mut usize,
         reader: &mut crate::inspection::InspectionObjects,
     ) -> Result<std::sync::Arc<Vec<u8>>, crate::Error> {
         if let Some(hit) = local.get(&id) {
@@ -652,8 +656,15 @@ impl SharedTrees {
             && let Some(hit) = guard.0.get(&id)
         {
             let arc = std::sync::Arc::clone(hit);
-            if local.len() < 4096 {
-                local.insert(id, std::sync::Arc::clone(&arc));
+            let len = arc.len();
+            if len <= Self::MAX_CACHEABLE_BYTES {
+                if local.len() >= 4096 || local_bytes.saturating_add(len) > Self::LOCAL_MAX_BYTES {
+                    local.clear();
+                    *local_bytes = 0;
+                }
+                if local.insert(id, std::sync::Arc::clone(&arc)).is_none() {
+                    *local_bytes = local_bytes.saturating_add(len);
+                }
             }
             return Ok(arc);
         }
@@ -665,17 +676,23 @@ impl SharedTrees {
             });
         }
         let arc = std::sync::Arc::new(data);
-        if local.len() < 4096 {
-            local.insert(id, std::sync::Arc::clone(&arc));
-        }
-        if let Ok(mut guard) = self.cache.write() {
-            if guard.1.saturating_add(arc.len()) > Self::MAX_BYTES {
-                guard.0.clear();
-                guard.1 = 0;
+        let len = arc.len();
+        if len <= Self::MAX_CACHEABLE_BYTES {
+            if local.len() >= 4096 || local_bytes.saturating_add(len) > Self::LOCAL_MAX_BYTES {
+                local.clear();
+                *local_bytes = 0;
             }
-            let len = arc.len();
-            if guard.0.insert(id, std::sync::Arc::clone(&arc)).is_none() {
-                guard.1 = guard.1.saturating_add(len);
+            if local.insert(id, std::sync::Arc::clone(&arc)).is_none() {
+                *local_bytes = local_bytes.saturating_add(len);
+            }
+            if let Ok(mut guard) = self.cache.write() {
+                if guard.1.saturating_add(len) > Self::MAX_BYTES {
+                    guard.0.clear();
+                    guard.1 = 0;
+                }
+                if guard.0.insert(id, std::sync::Arc::clone(&arc)).is_none() {
+                    guard.1 = guard.1.saturating_add(len);
+                }
             }
         }
         Ok(arc)
@@ -690,6 +707,7 @@ fn run_triplet_chunk(
     hash: crate::HashKind,
 ) -> Result<Vec<(usize, Vec<CombinedRow>)>, crate::Error> {
     let mut local: crate::inspection::IdMap<std::sync::Arc<Vec<u8>>> = Default::default();
+    let mut local_bytes = 0usize;
     let mut results = Vec::with_capacity(chunk.len());
     let mut pending: Vec<PendingTriplet> = Vec::new();
     for &(merge_idx, [left, right, result]) in chunk {
@@ -706,19 +724,25 @@ fn run_triplet_chunk(
                 continue;
             }
             let d0 = match ids[0] {
-                Some(id) if !id.is_empty_tree() => Some(shared.get(id, &mut local, reader)?),
+                Some(id) if !id.is_empty_tree() => {
+                    Some(shared.get(id, &mut local, &mut local_bytes, reader)?)
+                }
                 _ => None,
             };
             let d1 = if ids[1] == ids[0] {
                 d0.clone()
             } else {
                 match ids[1] {
-                    Some(id) if !id.is_empty_tree() => Some(shared.get(id, &mut local, reader)?),
+                    Some(id) if !id.is_empty_tree() => {
+                        Some(shared.get(id, &mut local, &mut local_bytes, reader)?)
+                    }
                     _ => None,
                 }
             };
             let d2 = match ids[2] {
-                Some(id) if !id.is_empty_tree() => Some(shared.get(id, &mut local, reader)?),
+                Some(id) if !id.is_empty_tree() => {
+                    Some(shared.get(id, &mut local, &mut local_bytes, reader)?)
+                }
                 _ => None,
             };
             let slices: [&[u8]; 3] = [
@@ -929,15 +953,20 @@ impl<'a> CombinedHistory<'a> {
                         break;
                     };
                     reader.set_delta_cache_limit(32 * 1024 * 1024);
-                    spawned_workers = true;
                     let shared_ref = &shared;
                     let io = io.clone();
                     let chunk = *chunk;
-                    handles.push(scope.spawn(move || {
+                    match std::thread::Builder::new().spawn_scoped(scope, move || {
                         let _guard = crate::fsx::enter_io_scope(io);
                         let res = run_triplet_chunk(chunk, &mut reader, shared_ref, hash);
                         (res, crate::store::hotpath_counters())
-                    }));
+                    }) {
+                        Ok(handle) => {
+                            spawned_workers = true;
+                            handles.push(handle);
+                        }
+                        Err(_) => break,
+                    }
                 }
                 let mut all = Vec::with_capacity(handles.len() + 1);
                 let remaining_start = 1 + handles.len();
@@ -960,10 +989,12 @@ impl<'a> CombinedHistory<'a> {
                 Ok(all)
             });
             shared.into_cache(&mut self.tree_cache, &mut self.tree_cache_bytes);
+            let partials = partials?;
             if spawned_workers {
-                crate::store::count_work(|work| work.patch_worker_pairs += entries.len());
+                let processed = triplets.len();
+                crate::store::count_work(|work| work.patch_worker_pairs += processed);
             }
-            for batch in partials? {
+            for batch in partials {
                 for (merge_idx, rows) in batch {
                     out[merge_idx] = rows;
                 }
@@ -978,60 +1009,75 @@ impl<'a> CombinedHistory<'a> {
             .collect();
         let mut missing_trees = Vec::new();
         let mut seen_trees = crate::history_filter::IdSet::default();
+        const LEVEL_BATCH: usize = 32;
+        const MAX_CACHEABLE_SERIAL: usize = 2 * 1024 * 1024;
         while !pending.is_empty() {
-            if self.tree_cache_bytes > Self::MAX_TREE_CACHE_BYTES {
-                self.tree_cache.clear();
-                self.tree_cache_bytes = 0;
-            }
-            missing_trees.clear();
-            seen_trees.clear();
-            for (_, _, ids) in &pending {
-                for id in ids.iter().flatten() {
-                    if !id.is_empty_tree()
-                        && !self.tree_cache.contains_key(id)
-                        && seen_trees.insert(*id)
-                    {
-                        missing_trees.push(*id);
+            let mut next_pending: Vec<PendingTriplet> = Vec::new();
+            for chunk in pending.chunks(LEVEL_BATCH) {
+                missing_trees.clear();
+                seen_trees.clear();
+                let mut chunk_trees: crate::inspection::IdMap<std::sync::Arc<Vec<u8>>> =
+                    Default::default();
+                for (_, _, ids) in chunk {
+                    for id in ids.iter().flatten() {
+                        if !id.is_empty_tree() && seen_trees.insert(*id) {
+                            if let Some(hit) = self.tree_cache.get(id) {
+                                chunk_trees.insert(*id, std::sync::Arc::clone(hit));
+                            } else {
+                                missing_trees.push(*id);
+                            }
+                        }
                     }
                 }
-            }
-            if !missing_trees.is_empty() {
-                let cache = &mut self.tree_cache;
-                let cache_bytes = &mut self.tree_cache_bytes;
-                walk.objects
-                    .batch_read_exact::<crate::Error>(&missing_trees, |_, id, obj| {
-                        let Some((kind, data)) = obj else {
-                            return Err(crate::Error::MissingObject(id));
-                        };
-                        if kind != crate::ObjectKind::Tree {
-                            return Err(crate::Error::UnexpectedKind {
-                                expected: crate::ObjectKind::Tree,
-                                actual: kind,
-                            });
-                        }
-                        *cache_bytes = cache_bytes.saturating_add(data.len());
-                        cache.insert(id, std::sync::Arc::new(data));
-                        Ok(())
-                    })?;
-            }
+                if !missing_trees.is_empty() {
+                    let cache = &mut self.tree_cache;
+                    let cache_bytes = &mut self.tree_cache_bytes;
+                    walk.objects.batch_read_exact::<crate::Error>(
+                        &missing_trees,
+                        |_, id, obj| {
+                            let Some((kind, data)) = obj else {
+                                return Err(crate::Error::MissingObject(id));
+                            };
+                            if kind != crate::ObjectKind::Tree {
+                                return Err(crate::Error::UnexpectedKind {
+                                    expected: crate::ObjectKind::Tree,
+                                    actual: kind,
+                                });
+                            }
+                            let len = data.len();
+                            let arc = std::sync::Arc::new(data);
+                            chunk_trees.insert(id, std::sync::Arc::clone(&arc));
+                            if len <= MAX_CACHEABLE_SERIAL {
+                                if cache_bytes.saturating_add(len) > Self::MAX_TREE_CACHE_BYTES {
+                                    cache.clear();
+                                    *cache_bytes = 0;
+                                }
+                                if cache.insert(id, arc).is_none() {
+                                    *cache_bytes = cache_bytes.saturating_add(len);
+                                }
+                            }
+                            Ok(())
+                        },
+                    )?;
+                }
 
-            let mut next_pending: Vec<PendingTriplet> = Vec::new();
-            for (merge_idx, prefix, ids) in &pending {
-                let slices: [&[u8]; 3] = ids.map(|slot| match slot {
-                    Some(id) if !id.is_empty_tree() => {
-                        self.tree_cache.get(&id).map_or(&[][..], |v| v.as_slice())
-                    }
-                    _ => &[][..],
-                });
-                step_three_way_triplet(
-                    *merge_idx,
-                    prefix,
-                    slices,
-                    hash,
-                    &mut budgets[*merge_idx],
-                    &mut out[*merge_idx],
-                    &mut next_pending,
-                )?;
+                for (merge_idx, prefix, ids) in chunk {
+                    let slices: [&[u8]; 3] = ids.map(|slot| match slot {
+                        Some(id) if !id.is_empty_tree() => {
+                            chunk_trees.get(&id).map_or(&[][..], |v| v.as_slice())
+                        }
+                        _ => &[][..],
+                    });
+                    step_three_way_triplet(
+                        *merge_idx,
+                        prefix,
+                        slices,
+                        hash,
+                        &mut budgets[*merge_idx],
+                        &mut out[*merge_idx],
+                        &mut next_pending,
+                    )?;
+                }
             }
             pending = next_pending;
         }

@@ -124,7 +124,41 @@ fn unindexed_rev_list_count_sequential_pack_run_scaling_n_2n_4n() -> Result {
 
             // Full HEAD count without commit-graph.
             let expected_head = git_count(root, &["HEAD"])?;
+            // Confirm the fixture pack actually contains OFS_DELTA records (type 6)
+            // so the zero-tree-decode assertion below cannot pass vacuously.
+            let pack_path = fs::read_dir(root.join(".git/objects/pack"))?
+                .filter_map(|e| e.ok().map(|e| e.path()))
+                .find(|p| p.extension().and_then(|e| e.to_str()) == Some("pack"))
+                .ok_or("missing pack")?;
+            let pack_bytes = fs::read(&pack_path)?;
+            assert!(pack_bytes.len() > 12 && &pack_bytes[..4] == b"PACK");
+            let mut has_ofs_delta = false;
+            {
+                let idx_path = pack_path.with_extension("idx");
+                let idx_bytes = fs::read(&idx_path)?;
+                let hash_len = if hash == "sha256" { 32 } else { 20 };
+                let fanout_end = 8 + 256 * 4;
+                let obj_count =
+                    u32::from_be_bytes(idx_bytes[fanout_end - 4..fanout_end].try_into()?) as usize;
+                let offsets_start = fanout_end + obj_count * hash_len + obj_count * 4;
+                for row in 0..obj_count {
+                    let off = u32::from_be_bytes(
+                        idx_bytes[offsets_start + row * 4..offsets_start + (row + 1) * 4]
+                            .try_into()?,
+                    ) as usize;
+                    if off < pack_bytes.len() && ((pack_bytes[off] >> 4) & 7) == 6 {
+                        has_ofs_delta = true;
+                        break;
+                    }
+                }
+            }
+            assert!(
+                has_ofs_delta,
+                "{hash} n={n}: fixture pack must contain OFS_DELTA records"
+            );
+
             reset_odb_perf_counters();
+            rgit_core::store::reset_hotpath_counters();
             let got_head = repo
                 .rev_list_count(
                     &[BStr::new(b"HEAD")],
@@ -133,14 +167,21 @@ fn unindexed_rev_list_count_sequential_pack_run_scaling_n_2n_4n() -> Result {
                 )?
                 .ok_or("expected unindexed fast count for HEAD")?;
             let perf = odb_perf_counters();
+            let hot = rgit_core::store::hotpath_counters();
             assert_eq!(got_head, expected_head, "{hash} n={n} HEAD count mismatch");
             run_hits.push(perf.commit_run_hits);
             idx_searches.push(perf.pack_idx_searches);
 
-            // Adjacent delta-compressed trees must NEVER be reconstructed during commit runs.
+            // Adjacent delta-compressed trees must NEVER be decoded or reconstructed
+            // during sequential commit runs.
             assert_eq!(
-                perf.delta_cache_evictions, 0,
-                "{hash} n={n}: commit walk must not pollute DeltaBaseCache: {perf:?}"
+                (
+                    perf.delta_cache_evictions,
+                    hot.odb_tree_reads,
+                    hot.rev_list_tree_reads
+                ),
+                (0, 0, 0),
+                "{hash} n={n}: commit walk must not decode or reconstruct adjacent delta trees: perf={perf:?} hot={hot:?}"
             );
 
             // Parity for --all, --first-parent, --merges, --no-merges, min/max parents.
@@ -379,49 +420,75 @@ fn unindexed_rev_list_count_loose_tags_alternates_replace_limits_and_corruption(
         }
     }
 
-    // Corrupt `.idx` CRC32 on the first looked-up commit must fail closed.
-    let dir = tempfile::tempdir()?;
-    let root = dir.path();
-    build_packed_history_with_delta_trees(root, "sha1", 32)?;
-    let head_hex = String::from_utf8(git_ok(root, &["rev-parse", "HEAD"])?)?;
-    let head_id = ObjectId::from_hex(head_hex.trim().as_bytes())?;
-    let pack_dir = root.join(".git/objects/pack");
-    let idx_path = fs::read_dir(&pack_dir)?
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .find(|p| p.extension().and_then(|e| e.to_str()) == Some("idx"))
-        .ok_or("missing idx")?;
-    let mut bytes = fs::read(&idx_path)?;
-    let start = 8 + 256 * 4;
-    let count = u32::from_be_bytes(bytes[start - 4..start].try_into()?) as usize;
-    let row = bytes[start..][..count * 20]
-        .as_chunks::<20>()
-        .0
-        .iter()
-        .position(|oid| oid.as_slice() == head_id.as_bytes())
-        .ok_or("missing HEAD in idx")?;
-    // Flip a CRC32 byte for HEAD's parent (the first commit looked up via `.idx`
-    // inside walk_unindexed_positive_commits) and HEAD itself.
-    bytes[start + count * 20 + 4 * row] ^= 0xff;
-    let perms = fs::metadata(&idx_path)?.permissions();
-    let mut writable = perms.clone();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        writable.set_mode(0o644);
-    }
-    fs::set_permissions(&idx_path, writable)?;
-    fs::write(&idx_path, &bytes)?;
+    // Corrupt parent commits independently of HEAD so `walk_unindexed_positive_commits`
+    // itself (not the initial HEAD peel!) detects and rejects both an `.idx` CRC32
+    // mismatch on `HEAD~1` and a mid-run pack payload flip on `HEAD~6`.
+    for target_rev in ["HEAD~1", "HEAD~6"] {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        build_packed_history_with_delta_trees(root, "sha1", 32)?;
+        let target_hex = String::from_utf8(git_ok(root, &["rev-parse", target_rev])?)?;
+        let target_id = ObjectId::from_hex(target_hex.trim().as_bytes())?;
+        let pack_dir = root.join(".git/objects/pack");
+        let idx_path = fs::read_dir(&pack_dir)?
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .find(|p| p.extension().and_then(|e| e.to_str()) == Some("idx"))
+            .ok_or("missing idx")?;
+        let pack_path = idx_path.with_extension("pack");
+        let mut bytes = fs::read(&idx_path)?;
+        let start = 8 + 256 * 4;
+        let count = u32::from_be_bytes(bytes[start - 4..start].try_into()?) as usize;
+        let row = bytes[start..][..count * 20]
+            .as_chunks::<20>()
+            .0
+            .iter()
+            .position(|oid| oid.as_slice() == target_id.as_bytes())
+            .ok_or("missing target commit in idx")?;
+        if target_rev == "HEAD~1" {
+            // Flip only `HEAD~1`'s CRC32 in `.idx` while keeping HEAD intact.
+            bytes[start + count * 20 + 4 * row] ^= 0xff;
+            let mut writable = fs::metadata(&idx_path)?.permissions();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                writable.set_mode(0o644);
+            }
+            #[cfg(not(unix))]
+            writable.set_readonly(false);
+            fs::set_permissions(&idx_path, writable)?;
+            fs::write(&idx_path, &bytes)?;
+        } else {
+            // Flip a byte inside `HEAD~6`'s compressed pack record payload so
+            // sequential run decoding (which authenticates OID/zlib) fails closed.
+            let offsets_start = start + count * 20 + count * 4;
+            let off = u32::from_be_bytes(
+                bytes[offsets_start + row * 4..offsets_start + (row + 1) * 4].try_into()?,
+            ) as usize;
+            let mut pack_bytes = fs::read(&pack_path)?;
+            let mut writable = fs::metadata(&pack_path)?.permissions();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                writable.set_mode(0o644);
+            }
+            #[cfg(not(unix))]
+            writable.set_readonly(false);
+            fs::set_permissions(&pack_path, writable)?;
+            pack_bytes[off + 6] ^= 0xff;
+            fs::write(&pack_path, &pack_bytes)?;
+        }
 
-    let repo = Repository::discover(root)?;
-    assert!(
-        repo.rev_list_count(
-            &[BStr::new(b"HEAD")],
-            &RevListOptions::default(),
-            GraphLimits::default()
-        )
-        .is_err(),
-        "corrupt `.idx` CRC32 must fail closed"
-    );
+        let repo = Repository::discover(root)?;
+        assert!(
+            repo.rev_list_count(
+                &[BStr::new(b"HEAD")],
+                &RevListOptions::default(),
+                GraphLimits::default()
+            )
+            .is_err(),
+            "corrupt {target_rev} (with HEAD intact) must fail closed during unindexed walk"
+        );
+    }
     Ok(())
 }
 

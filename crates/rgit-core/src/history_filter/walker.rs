@@ -921,60 +921,70 @@ impl<'a> Walker<'a> {
 
     /// Read a batch of selected commits in sorted `.idx` order and verify each
     /// commit against its commit-graph row. Returns `(id, parents, tree, data)`
-    /// for each commit so callers never re-read OIDL or CDAT. Returns `Ok(None)`
-    /// if any commit disagrees with its indexed row.
+    /// for each commit so callers never re-read OIDL or CDAT. Enforces
+    /// `max_bytes` during collection so unbounded logs cannot exhaust memory.
+    /// Returns `Ok(None)` if any commit disagrees with its indexed row.
     #[allow(clippy::type_complexity)]
     pub(super) fn batch_commits(
         &mut self,
         positions: &[(u32, WalkParents)],
+        commit_bytes: &mut usize,
+        max_bytes: usize,
     ) -> Result<Option<Vec<(ObjectId, Vec<ObjectId>, ObjectId, Vec<u8>)>>, Error> {
         if positions.is_empty() {
             return Ok(Some(Vec::new()));
         }
-        let ids: Vec<ObjectId> = positions
-            .iter()
-            .map(|(pos, _)| self.graph.id(*pos))
-            .collect();
-        let expected_trees: Vec<ObjectId> = positions
-            .iter()
-            .map(|(pos, _)| self.tree_cached(*pos))
-            .collect::<Result<Vec<_>, _>>()?;
         let hash = self.options.hash;
-        let graph = &self.graph;
-        let mut out = Vec::with_capacity(positions.len());
+        let mut out = Vec::with_capacity(positions.len().min(4096));
         let mut mismatch = false;
-        self.changes
-            .objects
-            .batch_read_exact::<Error>(&ids, |idx, id, obj| {
-                if mismatch {
-                    return Ok(());
-                }
-                let Some((kind, data)) = obj else {
-                    return Err(Error::MissingObject(id));
-                };
-                if kind != ObjectKind::Commit {
-                    return Err(Error::UnexpectedKind {
-                        expected: ObjectKind::Commit,
-                        actual: kind,
-                    });
-                }
-                let (pos, parents) = &positions[idx];
-                let commit = Commit::parse(&data, hash)?;
-                let agrees = commit.committer.seconds == graph.time(*pos)
-                    && commit.tree == expected_trees[idx]
-                    && commit
-                        .parents
-                        .iter()
-                        .copied()
-                        .eq(parents.as_slice().iter().map(|&p| graph.id(p)));
-                if !agrees {
-                    mismatch = true;
-                    return Ok(());
-                }
-                out.push((id, commit.parents, commit.tree, data));
-                Ok(())
-            })?;
-        Ok((!mismatch).then_some(out))
+        const CHUNK: usize = 2048;
+        for chunk in positions.chunks(CHUNK) {
+            let ids: Vec<ObjectId> = chunk.iter().map(|(pos, _)| self.graph.id(*pos)).collect();
+            let expected_trees: Vec<ObjectId> = chunk
+                .iter()
+                .map(|(pos, _)| self.tree_cached(*pos))
+                .collect::<Result<Vec<_>, _>>()?;
+            let graph = &self.graph;
+            self.changes
+                .objects
+                .batch_read_exact::<Error>(&ids, |idx, id, obj| {
+                    if mismatch {
+                        return Ok(());
+                    }
+                    let Some((kind, data)) = obj else {
+                        return Err(Error::MissingObject(id));
+                    };
+                    if kind != ObjectKind::Commit {
+                        return Err(Error::UnexpectedKind {
+                            expected: ObjectKind::Commit,
+                            actual: kind,
+                        });
+                    }
+                    *commit_bytes = commit_bytes.saturating_add(data.len());
+                    if *commit_bytes > max_bytes {
+                        return Err(store_corrupt("History query limit exceeded"));
+                    }
+                    let (pos, parents) = &chunk[idx];
+                    let commit = Commit::parse(&data, hash)?;
+                    let agrees = commit.committer.seconds == graph.time(*pos)
+                        && commit.tree == expected_trees[idx]
+                        && commit
+                            .parents
+                            .iter()
+                            .copied()
+                            .eq(parents.as_slice().iter().map(|&p| graph.id(p)));
+                    if !agrees {
+                        mismatch = true;
+                        return Ok(());
+                    }
+                    out.push((id, commit.parents, commit.tree, data));
+                    Ok(())
+                })?;
+            if mismatch {
+                return Ok(None);
+            }
+        }
+        Ok(Some(out))
     }
 
     /// Look ahead along the linear first-parent chain for Bloom-positive
@@ -990,6 +1000,7 @@ impl<'a> Walker<'a> {
         const MAX_SCAN_STEPS: usize = 4096;
         const MAX_TREES: usize = 128;
         const MIN_TREES: usize = 8;
+        #[cfg(unix)]
         const WORKERS: usize = 8;
 
         let max_steps = self.options.max_count.map_or(MAX_SCAN_STEPS, |n| {
@@ -999,6 +1010,7 @@ impl<'a> Walker<'a> {
             .options
             .max_count
             .map_or(MAX_TREES, |n| n.saturating_mul(2).clamp(16, MAX_TREES));
+        #[cfg(unix)]
         let path_idx = if let Some(&idx) = self.changes.memo.paths.get(path) {
             idx
         } else {
@@ -1070,99 +1082,112 @@ impl<'a> Walker<'a> {
         if trees.len() < MIN_TREES {
             return;
         }
-        let workers = std::thread::available_parallelism()
-            .map_or(1, |n| n.get().min(WORKERS).min(trees.len() / 16));
-        if workers < 2 {
+        #[cfg(not(unix))]
+        {
             self.changes.prefetch_literal_trees_batch(&trees, path);
-            return;
         }
         #[cfg(unix)]
-        self.changes.objects.prepare_parallel_reads(4096);
-        let hash = self.options.hash;
-        let io = crate::fsx::current_io_scope();
-        let results: Vec<Vec<(ObjectId, usize, TreeSlot)>> = std::thread::scope(|scope| {
-            let mut jobs = Vec::new();
-            let chunk_len = trees.len().div_ceil(workers);
-            let mut chunks = trees.chunks(chunk_len);
-            let first_chunk = chunks.next().unwrap_or_default();
-            for chunk in chunks {
-                let Some(mut reader) = self.changes.objects.history_reader() else {
-                    break;
-                };
-                reader.set_delta_cache_limit(32 * 1024 * 1024);
-                let io = io.clone();
-                if let Ok(job) = std::thread::Builder::new().spawn_scoped(scope, move || {
-                    let _guard = crate::fsx::enter_io_scope(io);
-                    let mut out = Vec::with_capacity(chunk.len());
-                    let mut seen = HashSet::new();
-                    for &root_tree in chunk {
-                        if scan_path_slots(&mut reader, root_tree, path, hash, &mut seen, &mut out)
+        {
+            let workers = std::thread::available_parallelism()
+                .map_or(1, |n| n.get().min(WORKERS).min(trees.len() / 16));
+            if workers < 2 {
+                self.changes.prefetch_literal_trees_batch(&trees, path);
+                return;
+            }
+            self.changes.objects.prepare_parallel_reads(4096);
+            let hash = self.options.hash;
+            let io = crate::fsx::current_io_scope();
+            let results: Vec<Vec<(ObjectId, usize, TreeSlot)>> = std::thread::scope(|scope| {
+                let mut jobs = Vec::new();
+                let chunk_len = trees.len().div_ceil(workers);
+                let mut chunks = trees.chunks(chunk_len);
+                let first_chunk = chunks.next().unwrap_or_default();
+                for chunk in chunks {
+                    let Some(mut reader) = self.changes.objects.history_reader() else {
+                        break;
+                    };
+                    reader.set_delta_cache_limit(32 * 1024 * 1024);
+                    let io = io.clone();
+                    if let Ok(job) = std::thread::Builder::new().spawn_scoped(scope, move || {
+                        let _guard = crate::fsx::enter_io_scope(io);
+                        let mut out = Vec::with_capacity(chunk.len());
+                        let mut seen = HashSet::new();
+                        for &root_tree in chunk {
+                            if scan_path_slots(
+                                &mut reader,
+                                root_tree,
+                                path,
+                                hash,
+                                &mut seen,
+                                &mut out,
+                            )
                             .is_err()
+                            {
+                                break;
+                            }
+                        }
+                        (out, crate::store::hotpath_counters())
+                    }) {
+                        jobs.push(job);
+                    }
+                }
+                let mut all = Vec::with_capacity(jobs.len() + 1);
+                if !jobs.is_empty() {
+                    let mut local = Vec::with_capacity(first_chunk.len());
+                    let mut seen = HashSet::new();
+                    for &root_tree in first_chunk {
+                        if scan_path_slots(
+                            &mut self.changes.objects,
+                            root_tree,
+                            path,
+                            hash,
+                            &mut seen,
+                            &mut local,
+                        )
+                        .is_err()
                         {
                             break;
                         }
                     }
-                    (out, crate::store::hotpath_counters())
-                }) {
-                    jobs.push(job);
+                    all.push(local);
+                } else {
+                    let mut local = Vec::with_capacity(trees.len());
+                    let mut seen = HashSet::new();
+                    for &root_tree in &trees {
+                        if scan_path_slots(
+                            &mut self.changes.objects,
+                            root_tree,
+                            path,
+                            hash,
+                            &mut seen,
+                            &mut local,
+                        )
+                        .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    all.push(local);
                 }
-            }
-            let mut all = Vec::with_capacity(jobs.len() + 1);
-            if !jobs.is_empty() {
-                let mut local = Vec::with_capacity(first_chunk.len());
-                let mut seen = HashSet::new();
-                for &root_tree in first_chunk {
-                    if scan_path_slots(
-                        &mut self.changes.objects,
-                        root_tree,
-                        path,
-                        hash,
-                        &mut seen,
-                        &mut local,
-                    )
-                    .is_err()
-                    {
-                        break;
+                for job in jobs {
+                    if let Ok((out, counters)) = job.join() {
+                        crate::store::add_scan_work(&counters);
+                        all.push(out);
                     }
                 }
-                all.push(local);
-            } else {
-                let mut local = Vec::with_capacity(trees.len());
-                let mut seen = HashSet::new();
-                for &root_tree in &trees {
-                    if scan_path_slots(
-                        &mut self.changes.objects,
-                        root_tree,
-                        path,
-                        hash,
-                        &mut seen,
-                        &mut local,
-                    )
-                    .is_err()
-                    {
-                        break;
+                all
+            });
+            const GENERATION: usize = 1 << 14;
+            for batch in results {
+                for (tree, start, slot) in batch {
+                    if self.changes.memo.recent.len() >= GENERATION {
+                        self.changes.memo.older = std::mem::take(&mut self.changes.memo.recent);
                     }
+                    self.changes
+                        .memo
+                        .recent
+                        .insert((tree, path_idx, start), slot);
                 }
-                all.push(local);
-            }
-            for job in jobs {
-                if let Ok((out, counters)) = job.join() {
-                    crate::store::add_scan_work(&counters);
-                    all.push(out);
-                }
-            }
-            all
-        });
-        const GENERATION: usize = 1 << 14;
-        for batch in results {
-            for (tree, start, slot) in batch {
-                if self.changes.memo.recent.len() >= GENERATION {
-                    self.changes.memo.older = std::mem::take(&mut self.changes.memo.recent);
-                }
-                self.changes
-                    .memo
-                    .recent
-                    .insert((tree, path_idx, start), slot);
             }
         }
     }
@@ -2020,7 +2045,17 @@ impl TreeChanges {
             let mut rest = raw;
             let mut found = None;
             while !rest.is_empty() {
-                let (mode, after_space) = if rest.len() > 6 && rest[6] == b' ' {
+                // Check the 5-byte directory mode separator before offset 6 so
+                // a valid directory whose name starts with a space (`40000  dir`)
+                // is never misread as a 6-byte mode.
+                let (mode, after_space) = if rest.len() > 5 && rest[5] == b' ' {
+                    let mode = if &rest[..5] == b"40000" {
+                        rgit_kernel::tree::TreeMode::Tree
+                    } else {
+                        crate::inspection::read_tree_mode(&rest[..5])?
+                    };
+                    (mode, &rest[6..])
+                } else if rest.len() > 6 && rest[6] == b' ' {
                     let mode = match &rest[..6] {
                         b"100644" => rgit_kernel::tree::TreeMode::File,
                         b"100755" => rgit_kernel::tree::TreeMode::Executable,
@@ -2029,13 +2064,6 @@ impl TreeChanges {
                         other => crate::inspection::read_tree_mode(other)?,
                     };
                     (mode, &rest[7..])
-                } else if rest.len() > 5 && rest[5] == b' ' {
-                    let mode = if &rest[..5] == b"40000" {
-                        rgit_kernel::tree::TreeMode::Tree
-                    } else {
-                        crate::inspection::read_tree_mode(&rest[..5])?
-                    };
-                    (mode, &rest[6..])
                 } else {
                     let space = rest
                         .iter()
@@ -2090,6 +2118,7 @@ impl TreeChanges {
 /// Scan a root tree down one literal path in chronological pack-offset order
 /// (using 1-probe interpolation `.idx` lookups and the worker's 32 MiB delta
 /// cache) with fast canonical mode + `find_byte` scanning.
+#[cfg(unix)]
 fn scan_path_slots(
     objects: &mut InspectionObjects,
     mut tree: ObjectId,

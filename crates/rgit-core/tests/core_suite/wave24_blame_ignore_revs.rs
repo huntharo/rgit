@@ -558,3 +558,122 @@ fn unindexed_first_parent_and_ignore_revs_linear_scaling_dual_hash() -> Result {
     }
     Ok(())
 }
+
+/// Pin deterministic sub-quadratic fuzzy comparison work counts (`n`/`2n`/`4n`)
+/// for BOTH Pass 1 (whole-file equal-certainty case-change hunk) and Pass 2
+/// (per-line insertions sharing common boilerplate across `n` separate hunks),
+/// while verifying 100% parity with black-box C Git.
+#[test]
+fn fuzzy_ignore_revs_pass1_and_pass2_scale_subquadratically_with_git_parity() -> Result {
+    let mut pass1_cmp = Vec::new();
+    let mut pass2_cmp = Vec::new();
+    for n in [128usize, 256, 512] {
+        // 1. Pass 1: single whole-file equal-certainty hunk (uniform formatting change).
+        {
+            let dir = tempfile::tempdir()?;
+            let root = dir.path();
+            init_repo(root, "sha1")?;
+            let orig: String = (0..n)
+                .map(|i| {
+                    format!(
+                        "  pkg_item_{i:04} = callPackage ../by-name/p/pkg_item_{i:04}/package.nix {{ idx = {i}; }};\n"
+                    )
+                })
+                .collect();
+            fs::write(root.join("all.nix"), &orig)?;
+            git_in(root, &["add", "all.nix"])?;
+            git_in(root, &["commit", "-qm", "base"])?;
+
+            let reformatted: String = (0..n)
+                .map(|i| {
+                    format!(
+                        "  pkg_item_{i:04} = callPackage ../by-name/p/pkg_item_{i:04}/package.nix {{ idx = {i}; fmt = 1; }};\n"
+                    )
+                })
+                .collect();
+            fs::write(root.join("all.nix"), &reformatted)?;
+            git_in(root, &["commit", "-qam", "reformat whole file"])?;
+            let ignored = BTreeSet::from([head_oid(root)?]);
+
+            let expected = git_rows(root, "all.nix", false, &ignored)?;
+            let repo = Repository::discover(root)?;
+            reset_hotpath_counters();
+            let actual = rgit_rows(&repo, b"all.nix", false, &ignored)?;
+            let counts = hotpath_counters();
+            assert_eq!(actual, expected, "Pass 1 n={n}: blame mismatch vs C Git");
+            assert!(
+                counts.blame_fuzzy_comparisons > 0,
+                "Pass 1 n={n}: expected non-zero blame_fuzzy_comparisons"
+            );
+            pass1_cmp.push(counts.blame_fuzzy_comparisons);
+        }
+
+        // 2. Pass 2: `n` separate pure-insertion hunks (one inserted line after
+        //    every original line) with shared boilerplate + distinct per-line tag.
+        {
+            let dir = tempfile::tempdir()?;
+            let root = dir.path();
+            init_repo(root, "sha1")?;
+            let tag_of = |i: usize| -> String {
+                // Distinct realistic multi-bigram package identifier (6+ rare
+                // bigrams per line) embedded inside shared boilerplate.
+                const ALPH: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789";
+                let a = ALPH[(i / 36) % 36] as char;
+                let b = ALPH[i % 36] as char;
+                let c = ALPH[(i / 19 + 7) % 36] as char;
+                let d = ALPH[(i * 13 + 3) % 36] as char;
+                let e = ALPH[(i / 11 + 17) % 36] as char;
+                let f = ALPH[(i * 29 + 11) % 36] as char;
+                format!("pkg_{a}{b}{c}{d}{e}{f}_{b}{d}{f}{a}")
+            };
+            let orig: String = (0..n)
+                .map(|i| {
+                    let tag = tag_of(i);
+                    format!(
+                        "  entry_{tag} = callPackage ../pkgs/shared-boilerplate/entry_{tag}.nix {{ rev = {i}; }};\n"
+                    )
+                })
+                .collect();
+            fs::write(root.join("inserted.nix"), &orig)?;
+            git_in(root, &["add", "inserted.nix"])?;
+            git_in(root, &["commit", "-qm", "base"])?;
+
+            let mut expanded = String::new();
+            for i in 0..n {
+                let tag = tag_of(i);
+                expanded.push_str(&format!(
+                    "  entry_{tag} = callPackage ../pkgs/shared-boilerplate/entry_{tag}.nix {{ rev = {i}; }};\n"
+                ));
+                expanded.push_str(&format!(
+                    "  entry_{tag}_extra = callPackage ../pkgs/shared-boilerplate/entry_{tag}.nix {{ extra = {i}; }};\n"
+                ));
+            }
+            fs::write(root.join("inserted.nix"), &expanded)?;
+            git_in(root, &["commit", "-qam", "insert after every line"])?;
+            let ignored = BTreeSet::from([head_oid(root)?]);
+
+            let expected = git_rows(root, "inserted.nix", false, &ignored)?;
+            let repo = Repository::discover(root)?;
+            reset_hotpath_counters();
+            let actual = rgit_rows(&repo, b"inserted.nix", false, &ignored)?;
+            let counts = hotpath_counters();
+            assert_eq!(actual, expected, "Pass 2 n={n}: blame mismatch vs C Git");
+            assert!(
+                counts.blame_fuzzy_comparisons > 0,
+                "Pass 2 n={n}: expected non-zero blame_fuzzy_comparisons"
+            );
+            pass2_cmp.push(counts.blame_fuzzy_comparisons);
+        }
+    }
+    // Quadratic growth at 4x N would be ~16x; segment-tree Pass 1 and
+    // prefix-filtered Pass 2 must stay strictly sub-quadratic (<= 8x).
+    assert!(
+        pass1_cmp[2] <= pass1_cmp[0] * 8 + 256,
+        "Pass 1 blame_fuzzy_comparisons grew quadratically across n/2n/4n: {pass1_cmp:?}"
+    );
+    assert!(
+        pass2_cmp[2] <= pass2_cmp[0] * 8 + 256,
+        "Pass 2 blame_fuzzy_comparisons grew quadratically across n/2n/4n: {pass2_cmp:?}"
+    );
+    Ok(())
+}

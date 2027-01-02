@@ -1705,36 +1705,6 @@ fn line_fingerprint(line: &[u8]) -> Vec<u16> {
     out
 }
 
-/// Fast zero-allocation upper bound on shared bigrams between `line` and the
-/// union bitset of all Pass 2 candidate lines.
-#[inline]
-fn count_bitset_hits(line: &[u8], bitset: &[u64; 1024]) -> usize {
-    let mut hits = 0usize;
-    let mut last_space = true;
-    let mut prev = b' ';
-    for &raw in line {
-        if is_fuzzy_space(raw) {
-            if !last_space {
-                let bg = (usize::from(prev) << 8) | usize::from(b' ');
-                hits += ((bitset[bg >> 6] >> (bg & 63)) & 1) as usize;
-                prev = b' ';
-                last_space = true;
-            }
-        } else {
-            let b = raw.to_ascii_lowercase();
-            let bg = (usize::from(prev) << 8) | usize::from(b);
-            hits += ((bitset[bg >> 6] >> (bg & 63)) & 1) as usize;
-            prev = b;
-            last_space = false;
-        }
-    }
-    if !last_space {
-        let bg = (usize::from(prev) << 8) | usize::from(b' ');
-        hits += ((bitset[bg >> 6] >> (bg & 63)) & 1) as usize;
-    }
-    hits
-}
-
 /// Multiset intersection size of two sorted bigram slices.
 #[inline]
 fn fp_sim(a: &[u16], b: &[u16]) -> usize {
@@ -1832,20 +1802,271 @@ fn guess_hunks_for_claims(
         best_d: usize,
     }
 
+    /// Reusable parent-file inverted bigram index for Pass 2 rescue with exact
+    /// `max_tf`-tightened prefix-filtering (rarest bigrams first) and
+    /// identical-fingerprint deduplication.
+    struct ParentBigramIndex {
+        unique_fps: Vec<(Vec<u16>, Vec<usize>)>,
+        /// Maps each bigram to `(max_tf_across_parent_lines, posting_uids)`.
+        postings: FxHashMap<u16, (usize, Vec<u32>)>,
+        is_dirty: Vec<bool>,
+        dirty_lines: Vec<usize>,
+        seen_gen: Vec<u32>,
+        acc: Vec<u32>,
+        touched: Vec<u32>,
+        stamp: u32,
+    }
+
+    impl ParentBigramIndex {
+        fn build(previous: &File, shared_old_fps: &mut [Option<Vec<u16>>]) -> Self {
+            let mut fp_to_uid: FxHashMap<Vec<u16>, u32> = FxHashMap::default();
+            let mut unique_fps: Vec<(Vec<u16>, Vec<usize>)> = Vec::new();
+            let mut postings: FxHashMap<u16, (usize, Vec<u32>)> = FxHashMap::default();
+            for (j, slot) in shared_old_fps.iter_mut().enumerate() {
+                let fp = slot.get_or_insert_with(|| line_fingerprint(previous.line(j)));
+                if fp.len() < FUZZY_WHOLE_FILE_MIN_SIM {
+                    continue;
+                }
+                if let Some(&uid) = fp_to_uid.get(fp.as_slice()) {
+                    unique_fps[uid as usize].1.push(j);
+                } else {
+                    let uid = unique_fps.len() as u32;
+                    let mut idx = 0usize;
+                    while idx < fp.len() {
+                        let bg = fp[idx];
+                        let start = idx;
+                        while idx < fp.len() && fp[idx] == bg {
+                            idx += 1;
+                        }
+                        let tf = idx - start;
+                        let entry = postings.entry(bg).or_insert_with(|| (0, Vec::new()));
+                        if tf > entry.0 {
+                            entry.0 = tf;
+                        }
+                        entry.1.push(uid);
+                    }
+                    fp_to_uid.insert(fp.clone(), uid);
+                    unique_fps.push((fp.clone(), vec![j]));
+                }
+            }
+            let seen_gen = vec![0u32; unique_fps.len()];
+            let acc = vec![0u32; unique_fps.len()];
+            Self {
+                unique_fps,
+                postings,
+                is_dirty: vec![false; previous.len()],
+                dirty_lines: Vec::new(),
+                seen_gen,
+                acc,
+                touched: Vec::new(),
+                stamp: 0,
+            }
+        }
+
+        fn mark_dirty(&mut self, j: usize) {
+            if !self.is_dirty[j] {
+                self.is_dirty[j] = true;
+                self.dirty_lines.push(j);
+            }
+        }
+
+        fn closest_clean(&self, lines: &[usize], target: usize) -> Option<(usize, usize)> {
+            let pos = lines.partition_point(|&j| j < target);
+            let mut best: Option<(usize, usize)> = None;
+            // Scan left from `pos` to first non-dirty line.
+            for &j in lines[..pos].iter().rev() {
+                if !self.is_dirty[j] {
+                    let d = target - j;
+                    best = Some((d, j));
+                    break;
+                }
+            }
+            // Scan right from `pos` to first non-dirty line.
+            for &j in &lines[pos..] {
+                if !self.is_dirty[j] {
+                    let d = j - target;
+                    if best.is_none_or(|(bd, bj)| d < bd || (d == bd && j < bj)) {
+                        best = Some((d, j));
+                    }
+                    break;
+                }
+            }
+            best
+        }
+
+        fn rescue_candidate(
+            &mut self,
+            cand: &mut RescueCandidate,
+            shared_old_fps: &[Option<Vec<u16>>],
+            terms: &mut Vec<(usize, u16, usize)>,
+            fuzzy_cmp: &mut usize,
+        ) {
+            let update = |cand: &mut RescueCandidate, s: usize, j: usize| {
+                let d = j.abs_diff(cand.new_line);
+                if s > cand.best_s
+                    || (s == cand.best_s
+                        && (d < cand.best_d
+                            || (d == cand.best_d && cand.best_j.is_none_or(|prev| j < prev))))
+                {
+                    cand.best_s = s;
+                    cand.best_j = Some(j);
+                    cand.best_d = d;
+                }
+            };
+
+            // 1. Check any lines mutated by Pass 1 after the index was built.
+            for &j in &self.dirty_lines {
+                if let Some(of) = shared_old_fps[j].as_deref()
+                    && of.len() >= FUZZY_WHOLE_FILE_MIN_SIM
+                {
+                    *fuzzy_cmp += 1;
+                    let s = fp_sim(&cand.fp, of);
+                    if s >= FUZZY_WHOLE_FILE_MIN_SIM {
+                        update(cand, s, j);
+                    }
+                }
+            }
+
+            // 2. Group `cand.fp` into distinct `(df, bg, capped_mult)` where
+            //    `capped_mult = min(tf_cand(bg), max_tf_parent(bg))` is the
+            //    exact maximum contribution `bg` can make to any parent line.
+            terms.clear();
+            let mut rem_mult = 0usize;
+            let mut idx = 0usize;
+            while idx < cand.fp.len() {
+                let bg = cand.fp[idx];
+                let start = idx;
+                while idx < cand.fp.len() && cand.fp[idx] == bg {
+                    idx += 1;
+                }
+                let mult = idx - start;
+                if let Some((max_tf, list)) = self.postings.get(&bg) {
+                    let eff = mult.min(*max_tf);
+                    if eff > 0 {
+                        rem_mult += eff;
+                        terms.push((list.len(), bg, eff));
+                    }
+                }
+            }
+            terms.sort_unstable_by_key(|&(df, bg, _)| (df, bg));
+
+            self.stamp = self.stamp.wrapping_add(1);
+            if self.stamp == 0 {
+                self.seen_gen.fill(0);
+                self.stamp = 1;
+            }
+            let stamp = self.stamp;
+
+            // Phase A: accumulate upper-bound hits across up to 8 cheap rare
+            // terms (`df <= 64`), then score touched candidates in descending
+            // hit order so the true match raises `best_s` first and prunes
+            // single-bigram collisions without calling `fp_sim`.
+            self.touched.clear();
+            let mut next_term = 0usize;
+            while next_term < terms.len()
+                && next_term < 8
+                && terms[next_term].0 <= 64
+                && rem_mult >= cand.best_s.max(FUZZY_WHOLE_FILE_MIN_SIM)
+            {
+                let (_, bg, eff) = terms[next_term];
+                if let Some((_, list)) = self.postings.get(&bg) {
+                    let add = eff.min(u32::MAX as usize) as u32;
+                    for &uid in list {
+                        let slot = uid as usize;
+                        if self.seen_gen[slot] != stamp {
+                            self.seen_gen[slot] = stamp;
+                            self.acc[slot] = add;
+                            self.touched.push(uid);
+                        } else {
+                            self.acc[slot] = self.acc[slot].saturating_add(add);
+                        }
+                    }
+                }
+                rem_mult -= eff;
+                next_term += 1;
+            }
+            let acc_slice = &self.acc;
+            self.touched
+                .sort_unstable_by(|&a, &b| acc_slice[b as usize].cmp(&acc_slice[a as usize]));
+            for i in 0..self.touched.len() {
+                let slot = self.touched[i] as usize;
+                let min_now = cand.best_s.max(FUZZY_WHOLE_FILE_MIN_SIM);
+                if (self.acc[slot] as usize).saturating_add(rem_mult) < min_now {
+                    break;
+                }
+                let (ref fp, ref lines) = self.unique_fps[slot];
+                if fp.len() < min_now {
+                    continue;
+                }
+                *fuzzy_cmp += 1;
+                let s = fp_sim(&cand.fp, fp);
+                if s >= min_now
+                    && let Some((_, j)) = self.closest_clean(lines, cand.new_line)
+                {
+                    update(cand, s, j);
+                }
+            }
+
+            // Phase B: continue exact prefix-filtering on remaining terms only
+            // if an unseen parent line could still reach `min_needed`.
+            for &(_, bg, eff) in &terms[next_term..] {
+                let min_needed = cand.best_s.max(FUZZY_WHOLE_FILE_MIN_SIM);
+                if rem_mult < min_needed {
+                    break;
+                }
+                if let Some((_, list)) = self.postings.get(&bg) {
+                    for &uid in list {
+                        let slot = uid as usize;
+                        if self.seen_gen[slot] == stamp {
+                            continue;
+                        }
+                        self.seen_gen[slot] = stamp;
+                        let (ref fp, ref lines) = self.unique_fps[slot];
+                        let min_now = cand.best_s.max(FUZZY_WHOLE_FILE_MIN_SIM);
+                        if fp.len() < min_now {
+                            continue;
+                        }
+                        *fuzzy_cmp += 1;
+                        let s = fp_sim(&cand.fp, fp);
+                        if s >= min_now
+                            && let Some((_, j)) = self.closest_clean(lines, cand.new_line)
+                        {
+                            update(cand, s, j);
+                        }
+                    }
+                }
+                rem_mult -= eff;
+            }
+        }
+    }
+
     // Lazily populated parent fingerprints; Pass 1 subtracts in place as hunks
     // are processed top-to-bottom so Pass 2 sees earlier/current subtractions.
     let mut shared_old_fps: Vec<Option<Vec<u16>>> = vec![None; previous.len()];
     let mut stack: Vec<(usize, usize, usize, usize)> = Vec::new();
     let mut rescue: Vec<RescueCandidate> = Vec::new();
-    let mut scratch_fp: Vec<u16> = Vec::new();
+    let mut parent_index: Option<ParentBigramIndex> = None;
+    let mut rescue_terms: Vec<(usize, u16, usize)> = Vec::new();
+    let mut fuzzy_cmp = 0usize;
     // Hunks without live claims only affect later Pass 2 rescues via Pass 1
     // bigram subtraction; defer them and drain lazily only if Pass 2 triggers.
     let mut pending_dead_hunks: Vec<(Range<usize>, Range<usize>)> = Vec::new();
 
+    #[inline]
+    fn better_cand(a: (usize, usize, usize), b: (usize, usize, usize)) -> (usize, usize, usize) {
+        if b.0 > a.0 || (b.0 == a.0 && b.0 > 0 && b.1 < a.1) {
+            b
+        } else {
+            a
+        }
+    }
+
     let run_pass1_hunk = |o_range: Range<usize>,
                           n_range: Range<usize>,
                           shared_old_fps: &mut [Option<Vec<u16>>],
+                          parent_index: &mut Option<ParentBigramIndex>,
                           stack: &mut Vec<(usize, usize, usize, usize)>,
+                          fuzzy_cmp: &mut usize,
                           want_result: bool|
      -> (Vec<Vec<u16>>, Vec<Option<usize>>) {
         let (o0, o1) = (o_range.start, o_range.end);
@@ -1859,57 +2080,215 @@ fn guess_hunks_for_claims(
         let new_fps: Vec<Vec<u16>> = (n0..n1).map(|i| line_fingerprint(file.line(i))).collect();
         let mut hunk_result: Vec<Option<usize>> = vec![None; n_orig];
 
+        let center_of = |i: usize| -> usize { ((2 * i + 1) * m_orig) / (2 * n_orig) };
+        let eval_line = |i: usize,
+                         ro0: usize,
+                         ro1: usize,
+                         hunk_result: &[Option<usize>],
+                         shared_old_fps: &[Option<Vec<u16>>],
+                         fuzzy_cmp: &mut usize|
+         -> (usize, usize, usize) {
+            if hunk_result[i].is_some() || new_fps[i].is_empty() {
+                return (0, i, 0);
+            }
+            let nf = &new_fps[i];
+            let center = center_of(i);
+            let lo = ro0.max(center.saturating_sub(FUZZY_SEARCH_RADIUS));
+            let hi = ro1.min(center + FUZZY_SEARCH_RADIUS + 1);
+            let mut b1_sim = 0usize;
+            let mut b1_j = 0usize;
+            let mut b1_dist = usize::MAX;
+            let mut b2_sim = 0usize;
+            for j in lo..hi {
+                let Some(of) = shared_old_fps[o0 + j].as_deref() else {
+                    continue;
+                };
+                if of.is_empty() {
+                    continue;
+                }
+                *fuzzy_cmp += 1;
+                let s = fp_sim(nf, of);
+                let d = j.abs_diff(center);
+                if s > b1_sim || (s == b1_sim && s > 0 && d < b1_dist) {
+                    if b1_sim > b2_sim {
+                        b2_sim = b1_sim;
+                    }
+                    b1_sim = s;
+                    b1_j = j;
+                    b1_dist = d;
+                } else if s > b2_sim {
+                    b2_sim = s;
+                }
+            }
+            if b1_sim > 0 {
+                (b1_sim * 2 - b2_sim, i, b1_j)
+            } else {
+                (0, i, 0)
+            }
+        };
+
+        // Use an exact max-segment-tree over `[0..n_orig)` for hunks large
+        // enough to hit O(N^2) equal-certainty rescoring: interior indices
+        // whose `±FUZZY_SEARCH_RADIUS` window is unaffected by `(ro0, ro1)`
+        // are queried in O(log N) and updated only around the subtracted `best_j`.
+        let use_segtree = n_orig > 32;
+        let seg_size = if use_segtree {
+            n_orig.next_power_of_two()
+        } else {
+            0
+        };
+        let mut seg: Vec<(usize, usize, usize)> = if use_segtree {
+            let mut tree = vec![(0, usize::MAX, 0); seg_size * 2];
+            for i in 0..n_orig {
+                tree[seg_size + i] =
+                    eval_line(i, 0, m_orig, &hunk_result, shared_old_fps, fuzzy_cmp);
+            }
+            for k in (1..seg_size).rev() {
+                tree[k] = better_cand(tree[k << 1], tree[(k << 1) | 1]);
+            }
+            tree
+        } else {
+            Vec::new()
+        };
+
+        let seg_update =
+            |seg: &mut [(usize, usize, usize)], idx: usize, val: (usize, usize, usize)| {
+                let mut p = seg_size + idx;
+                seg[p] = val;
+                p >>= 1;
+                while p > 0 {
+                    seg[p] = better_cand(seg[p << 1], seg[(p << 1) | 1]);
+                    p >>= 1;
+                }
+            };
+        let seg_query = |seg: &[(usize, usize, usize)], mut l: usize, mut r: usize| {
+            let mut acc = (0, usize::MAX, 0);
+            l += seg_size;
+            r += seg_size;
+            while l < r {
+                if l & 1 == 1 {
+                    acc = better_cand(acc, seg[l]);
+                    l += 1;
+                }
+                if r & 1 == 1 {
+                    r -= 1;
+                    acc = better_cand(acc, seg[r]);
+                }
+                l >>= 1;
+                r >>= 1;
+            }
+            acc
+        };
+
         stack.clear();
         stack.push((0, m_orig, 0, n_orig));
         while let Some((ro0, ro1, rn0, rn1)) = stack.pop() {
             if rn0 >= rn1 || ro0 >= ro1 {
                 continue;
             }
-            let mut best: Option<(usize, usize, usize)> = None;
-            for (i, nf) in new_fps.iter().enumerate().take(rn1).skip(rn0) {
-                if hunk_result[i].is_some() || nf.is_empty() {
-                    continue;
+            let best = if !use_segtree {
+                let mut acc = (0, usize::MAX, 0);
+                for i in rn0..rn1 {
+                    let cand = eval_line(i, ro0, ro1, &hunk_result, shared_old_fps, fuzzy_cmp);
+                    acc = better_cand(acc, cand);
                 }
-                let center = ((2 * i + 1) * m_orig) / (2 * n_orig);
-                let lo = ro0.max(center.saturating_sub(FUZZY_SEARCH_RADIUS));
-                let hi = ro1.min(center + FUZZY_SEARCH_RADIUS + 1);
-                let mut b1_sim = 0usize;
-                let mut b1_j = 0usize;
-                let mut b1_dist = usize::MAX;
-                let mut b2_sim = 0usize;
-                for j in lo..hi {
-                    let Some(of) = shared_old_fps[o0 + j].as_deref() else {
-                        continue;
-                    };
-                    if of.is_empty() {
-                        continue;
-                    }
-                    let s = fp_sim(nf, of);
-                    let d = j.abs_diff(center);
-                    if s > b1_sim || (s == b1_sim && s > 0 && d < b1_dist) {
-                        if b1_sim > b2_sim {
-                            b2_sim = b1_sim;
+                acc
+            } else {
+                // Find the contiguous interior `[int_lo, int_hi)` within
+                // `[rn0, rn1)` whose `±R` window is strictly inside `[ro0, ro1)`.
+                let int_lo = if ro0 == 0 {
+                    rn0
+                } else {
+                    let need = ro0 + FUZZY_SEARCH_RADIUS;
+                    let (mut l, mut r) = (rn0, rn1);
+                    while l < r {
+                        let mid = l + (r - l) / 2;
+                        if center_of(mid) < need {
+                            l = mid + 1;
+                        } else {
+                            r = mid;
                         }
-                        b1_sim = s;
-                        b1_j = j;
-                        b1_dist = d;
-                    } else if s > b2_sim {
-                        b2_sim = s;
                     }
+                    l
+                };
+                let int_hi = if ro1 == m_orig {
+                    rn1
+                } else {
+                    let (mut l, mut r) = (int_lo, rn1);
+                    while l < r {
+                        let mid = l + (r - l) / 2;
+                        if center_of(mid) + FUZZY_SEARCH_RADIUS < ro1 {
+                            l = mid + 1;
+                        } else {
+                            r = mid;
+                        }
+                    }
+                    l
+                };
+                let mut acc = if int_lo < int_hi {
+                    seg_query(&seg, int_lo, int_hi)
+                } else {
+                    (0, usize::MAX, 0)
+                };
+                for i in rn0..int_lo {
+                    let cand = eval_line(i, ro0, ro1, &hunk_result, shared_old_fps, fuzzy_cmp);
+                    acc = better_cand(acc, cand);
                 }
-                if b1_sim > 0 {
-                    let cert = b1_sim * 2 - b2_sim;
-                    if best.is_none_or(|(best_cert, _, _)| cert > best_cert) {
-                        best = Some((cert, i, b1_j));
+                for i in int_hi..rn1 {
+                    let cand = eval_line(i, ro0, ro1, &hunk_result, shared_old_fps, fuzzy_cmp);
+                    acc = better_cand(acc, cand);
+                }
+                acc
+            };
+            if best.0 == 0 {
+                continue;
+            }
+            let (_, best_i, best_j) = best;
+            hunk_result[best_i] = Some(best_j);
+            let mut old_mutated = false;
+            if let Some(target_fp) = shared_old_fps[o0 + best_j].as_mut() {
+                let before_len = target_fp.len();
+                fp_subtract(target_fp, &new_fps[best_i]);
+                if target_fp.len() != before_len {
+                    old_mutated = true;
+                    if let Some(idx) = parent_index.as_mut() {
+                        idx.mark_dirty(o0 + best_j);
                     }
                 }
             }
-            let Some((_, best_i, best_j)) = best else {
-                continue;
-            };
-            hunk_result[best_i] = Some(best_j);
-            if let Some(target_fp) = shared_old_fps[o0 + best_j].as_mut() {
-                fp_subtract(target_fp, &new_fps[best_i]);
+            if use_segtree {
+                seg_update(&mut seg, best_i, (0, best_i, 0));
+                if old_mutated {
+                    // Refresh only the contiguous slice of unmatched lines whose
+                    // `±FUZZY_SEARCH_RADIUS` window includes `best_j`.
+                    let min_c = best_j.saturating_sub(FUZZY_SEARCH_RADIUS);
+                    let max_c = best_j + FUZZY_SEARCH_RADIUS;
+                    let (mut aff_lo, mut r) = (0usize, n_orig);
+                    while aff_lo < r {
+                        let mid = aff_lo + (r - aff_lo) / 2;
+                        if center_of(mid) < min_c {
+                            aff_lo = mid + 1;
+                        } else {
+                            r = mid;
+                        }
+                    }
+                    let (mut aff_hi, mut r) = (aff_lo, n_orig);
+                    while aff_hi < r {
+                        let mid = aff_hi + (r - aff_hi) / 2;
+                        if center_of(mid) <= max_c {
+                            aff_hi = mid + 1;
+                        } else {
+                            r = mid;
+                        }
+                    }
+                    for i in aff_lo..aff_hi {
+                        if hunk_result[i].is_none() {
+                            let val =
+                                eval_line(i, 0, m_orig, &hunk_result, shared_old_fps, fuzzy_cmp);
+                            seg_update(&mut seg, i, val);
+                        }
+                    }
+                }
             }
             // Push right first so left pops first (exact left-before-right DFS).
             if best_i + 1 < rn1 && best_j < ro1 {
@@ -1944,8 +2323,15 @@ fn guess_hunks_for_claims(
         }
 
         if o0 < o1 {
-            let (new_fps, hunk_result) =
-                run_pass1_hunk(o_range, n_range, &mut shared_old_fps, &mut stack, true);
+            let (new_fps, hunk_result) = run_pass1_hunk(
+                o_range,
+                n_range,
+                &mut shared_old_fps,
+                &mut parent_index,
+                &mut stack,
+                &mut fuzzy_cmp,
+                true,
+            );
             rescue.clear();
             for &line in &claim_lines[start_idx..] {
                 if line >= n1 {
@@ -1986,51 +2372,31 @@ fn guess_hunks_for_claims(
         }
 
         // Pass 2: rescue unmatched live claims in this hunk against the parent
-        // file's current (post-subtraction) fingerprints.
+        // file's reusable inverted bigram index (reflecting Pass 1 subtractions).
         if !rescue.is_empty() && previous.len() > 0 {
             for (dead_o, dead_n) in pending_dead_hunks.drain(..) {
-                let _ = run_pass1_hunk(dead_o, dead_n, &mut shared_old_fps, &mut stack, false);
+                let _ = run_pass1_hunk(
+                    dead_o,
+                    dead_n,
+                    &mut shared_old_fps,
+                    &mut parent_index,
+                    &mut stack,
+                    &mut fuzzy_cmp,
+                    false,
+                );
             }
-            let mut bitset = [0u64; 1024];
-            for cand in &rescue {
-                for &bg in &cand.fp {
-                    let idx = usize::from(bg);
-                    bitset[idx >> 6] |= 1u64 << (idx & 63);
-                }
-            }
-            for (j, slot) in shared_old_fps.iter().enumerate() {
-                let candidate_fp: &[u16] = if let Some(fp) = slot.as_deref() {
-                    if fp.len() < FUZZY_WHOLE_FILE_MIN_SIM {
-                        continue;
-                    }
-                    fp
-                } else {
-                    let line = previous.line(j);
-                    if count_bitset_hits(line, &bitset) < FUZZY_WHOLE_FILE_MIN_SIM {
-                        continue;
-                    }
-                    line_fingerprint_into(line, &mut scratch_fp);
-                    &scratch_fp
-                };
-                for cand in &mut rescue {
-                    let s = fp_sim(&cand.fp, candidate_fp);
-                    if s < FUZZY_WHOLE_FILE_MIN_SIM {
-                        continue;
-                    }
-                    let d = j.abs_diff(cand.new_line);
-                    if s > cand.best_s || (s == cand.best_s && d < cand.best_d) {
-                        cand.best_s = s;
-                        cand.best_j = Some(j);
-                        cand.best_d = d;
-                    }
-                }
-            }
-            for cand in &rescue {
+            let index = parent_index
+                .get_or_insert_with(|| ParentBigramIndex::build(previous, &mut shared_old_fps));
+            for cand in &mut rescue {
+                index.rescue_candidate(cand, &shared_old_fps, &mut rescue_terms, &mut fuzzy_cmp);
                 if let Some(j) = cand.best_j {
                     guesses.insert(cand.new_line, j);
                 }
             }
         }
+    }
+    if fuzzy_cmp > 0 {
+        crate::store::bump_blame_fuzzy_comparisons(fuzzy_cmp);
     }
     guesses
 }
@@ -3285,8 +3651,15 @@ impl Repository {
                                 }
                                 #[cfg(not(unix))]
                                 {
-                                    revisions.insert(next_id, rev);
-                                    seen_commits += 1;
+                                    if !revisions.contains_key(&next_id) {
+                                        seen_commits += 1;
+                                        if seen_commits > limits.max_commits {
+                                            return Err(store_corrupt(
+                                                "Blame history limit exceeded",
+                                            ));
+                                        }
+                                        revisions.insert(next_id, rev);
+                                    }
                                 }
                             }
                             break;
@@ -3620,6 +3993,7 @@ struct PathTreeCache {
     components: Vec<Vec<u8>>,
     levels: Vec<IdMap<Option<(TreeMode, ObjectId)>>>,
     stashed: TreeEntryCache,
+    stashed_entries: usize,
 }
 
 impl PathTreeCache {
@@ -3630,8 +4004,13 @@ impl PathTreeCache {
         for (name, rows) in self.components.drain(..).zip(self.levels.drain(..)) {
             if !rows.is_empty() {
                 if let Some(existing) = self.stashed.get_mut(&name) {
+                    let before = existing.len();
                     existing.extend(rows);
+                    self.stashed_entries = self
+                        .stashed_entries
+                        .saturating_add(existing.len().saturating_sub(before));
                 } else {
+                    self.stashed_entries = self.stashed_entries.saturating_add(rows.len());
                     self.stashed.insert(name, rows);
                 }
             }
@@ -3641,6 +4020,7 @@ impl PathTreeCache {
         self.levels.reserve(self.components.len());
         for name in &self.components {
             let rows = self.stashed.remove(name).unwrap_or_default();
+            self.stashed_entries = self.stashed_entries.saturating_sub(rows.len());
             self.levels.push(rows);
         }
         self.path = Some(Arc::clone(path));
@@ -3648,9 +4028,9 @@ impl PathTreeCache {
 
     fn trim(&mut self) {
         let active: usize = self.levels.iter().map(HashMap::len).sum();
-        let stashed: usize = self.stashed.values().map(HashMap::len).sum();
-        if active.saturating_add(stashed) >= MAX_COMPONENT_CACHE_ENTRIES {
+        if active.saturating_add(self.stashed_entries) >= MAX_COMPONENT_CACHE_ENTRIES {
             self.stashed.clear();
+            self.stashed_entries = 0;
             if active >= MAX_COMPONENT_CACHE_ENTRIES {
                 for rows in &mut self.levels {
                     rows.clear();
@@ -4050,12 +4430,21 @@ fn batch_unindexed_first_parent(
     hash: crate::store::HashKind,
 ) -> Result<bool, Error> {
     const MAX_PREFETCHED_REVS: usize = 8192;
+    const MAX_PREFETCHED_EXTRA_PARENTS: usize = 16_384;
+    let mut prefetched_extra_parents: usize = prefetched_revs
+        .values()
+        .map(|r| r.extra_parents.as_deref().map_or(0, <[ObjectId]>::len))
+        .sum();
     let mut trees = Vec::with_capacity(batch.min(4096));
     trees.push(first_tree);
     let mut prev_tree = first_tree;
     let mut steps = 0usize;
     let max_steps = batch.saturating_mul(2);
-    while trees.len() < batch && steps < max_steps && prefetched_revs.len() < MAX_PREFETCHED_REVS {
+    while trees.len() < batch
+        && steps < max_steps
+        && prefetched_revs.len() < MAX_PREFETCHED_REVS
+        && prefetched_extra_parents < MAX_PREFETCHED_EXTRA_PARENTS
+    {
         let Some(cid) = next_commit else {
             break;
         };
@@ -4069,7 +4458,13 @@ fn batch_unindexed_first_parent(
                 break;
             };
             let meta = (rev.tree, rev.first_parent, rev.time);
-            prefetched_revs.insert(cid, rev);
+            let extra = rev.extra_parents.as_deref().map_or(0, <[ObjectId]>::len);
+            if prefetched_extra_parents.saturating_add(extra) <= MAX_PREFETCHED_EXTRA_PARENTS {
+                prefetched_extra_parents += extra;
+                prefetched_revs.insert(cid, rev);
+            } else {
+                break;
+            }
             meta
         };
         if ctree != prev_tree {
@@ -4103,7 +4498,10 @@ fn batch_unindexed_first_parent(
             // resolution so neither commit reading nor tree resolution
             // stalls the other core.
             let mut lookahead = 0usize;
-            while lookahead < batch && prefetched_revs.len() < MAX_PREFETCHED_REVS {
+            while lookahead < batch
+                && prefetched_revs.len() < MAX_PREFETCHED_REVS
+                && prefetched_extra_parents < MAX_PREFETCHED_EXTRA_PARENTS
+            {
                 if lookahead & 31 == 0 && next_idx.load(Relaxed) >= total {
                     break;
                 }
@@ -4120,7 +4518,15 @@ fn batch_unindexed_first_parent(
                         break;
                     };
                     let meta = (rev.first_parent, rev.time);
-                    prefetched_revs.insert(cid, rev);
+                    let extra = rev.extra_parents.as_deref().map_or(0, <[ObjectId]>::len);
+                    if prefetched_extra_parents.saturating_add(extra)
+                        <= MAX_PREFETCHED_EXTRA_PARENTS
+                    {
+                        prefetched_extra_parents += extra;
+                        prefetched_revs.insert(cid, rev);
+                    } else {
+                        break;
+                    }
                     meta
                 };
                 if pending_rank.is_some_and(|rank| rank >= (u64::MAX, ctime)) {
@@ -4761,6 +5167,10 @@ fn parse_commit_revision_fast(
     if a_sp == 0 || !a_date[..a_sp].iter().all(u8::is_ascii_digit) {
         return None;
     }
+    let _author_time = std::str::from_utf8(&a_date[..a_sp])
+        .ok()?
+        .parse::<i64>()
+        .ok()?;
     rest = &author_after[author_nl + 1..];
     // Parse `committer ` timestamp.
     let committer_after = rest.strip_prefix(b"committer ")?;

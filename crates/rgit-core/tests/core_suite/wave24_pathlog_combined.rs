@@ -250,7 +250,25 @@ fn unindexed_pathlog_treesame_merge_pruning_skips_side_branch_dual_hash() -> Res
         )?;
         let root_mark = mark;
 
-        // 150-commit unrelated side branch.
+        // 6 Formula commits on main (with EARLIER timestamps than the side
+        // branch so an unpruned committer-date priority queue would pop all
+        // 150 unrelated side commits before reaching main!).
+        let mut main_prev = root_mark;
+        for k in 1..=6usize {
+            mark += 1;
+            ts += 60;
+            let msg = format!("main {k}\n");
+            let body = format!("m{k}\n");
+            writeln!(
+                stream,
+                "commit refs/heads/main\nmark :{mark}\ncommitter A <a@b.test> {ts} +0000\ndata {}\n{msg}from :{main_prev}\nM 100644 inline Formula/a.rb\ndata {}\n{body}",
+                msg.len(),
+                body.len()
+            )?;
+            main_prev = mark;
+        }
+
+        // 150-commit unrelated side branch with NEWER timestamps than main.
         let mut side_prev = root_mark;
         for k in 1..=150usize {
             mark += 1;
@@ -267,28 +285,13 @@ fn unindexed_pathlog_treesame_merge_pruning_skips_side_branch_dual_hash() -> Res
         }
         let side_tip = side_prev;
 
-        // 6 Formula commits on main.
-        let mut main_prev = root_mark;
-        for k in 1..=6usize {
-            mark += 1;
-            ts += 60;
-            let msg = format!("main {k}\n");
-            let body = format!("m{k}\n");
-            writeln!(
-                stream,
-                "commit refs/heads/main\nmark :{mark}\ncommitter A <a@b.test> {ts} +0000\ndata {}\n{msg}from :{main_prev}\nM 100644 inline Formula/a.rb\ndata {}\n{body}",
-                msg.len(),
-                body.len()
-            )?;
-            main_prev = mark;
-        }
-
-        // Merge side into main (TREESAME on Formula/ to main_prev!).
+        // Also include a directory whose name starts with a leading space
+        // (` dir/x.txt`) to guard 5-byte `40000 ` tree-mode parsing.
         mark += 1;
         ts += 60;
         writeln!(
             stream,
-            "commit refs/heads/main\nmark :{mark}\ncommitter A <a@b.test> {ts} +0000\ndata 10\nmerge side\nfrom :{main_prev}\nmerge :{side_tip}\nM 100644 inline side/s.txt\ndata 4\ns150"
+            "commit refs/heads/main\nmark :{mark}\ncommitter A <a@b.test> {ts} +0000\ndata 10\nmerge side\nfrom :{main_prev}\nmerge :{side_tip}\nM 100644 inline side/s.txt\ndata 4\ns150\nM 100644 inline  dir/x.txt\ndata 2\nx\n"
         )?;
         run_fast_import(root, &stream)?;
         git(root, &["repack", "-adf", "--window=0"])?;

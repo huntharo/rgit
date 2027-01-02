@@ -2241,8 +2241,7 @@ impl Checkout {
                 let is_output = outputs.contains(&crate::ObjectId::from(id));
                 if !is_output
                     && allow_preimage_header
-                    && !reader.may_be_loose(id)
-                    && let Ok((ObjectKind::Blob, size)) = reader.read_header(id)
+                    && let Ok(Some((ObjectKind::Blob, size))) = reader.read_packed_header(id)
                 {
                     verified.push((
                         id,
@@ -2260,10 +2259,10 @@ impl Checkout {
                 };
                 blob.loose = reader.checkout_blob(id, &mut blob).map_err(boxed)?;
                 if let Some(data) = &blob.bytes {
-                    if data.len() > remaining {
+                    if data.capacity() > remaining {
                         blob.bytes = None;
                     } else {
-                        remaining -= data.len();
+                        remaining -= data.capacity();
                     }
                 }
                 verified.push((id, blob));
@@ -4161,8 +4160,6 @@ impl Checkout {
                         let (dir, leaf) = split_leaf(path);
                         let parent = if dir.is_empty() {
                             wt.clone()
-                        } else if cfg!(target_os = "linux") && !super::object::failpoint_active() {
-                            (*cache.get_held(dir)?).clone()
                         } else {
                             cache.get(dir)?
                         };
@@ -4179,29 +4176,13 @@ impl Checkout {
                     let parent = parent.as_ref().unwrap_or(wt);
                     #[cfg(unix)]
                     let parent = &parent;
-                    let mut preimage_verified = false;
-                    #[cfg(target_os = "linux")]
-                    if !super::object::failpoint_active()
-                        && matches!(expected.kind, Kind::File { .. })
-                        && self.clean.contains_key(path)
+                    if !self.clean.contains_key(path)
+                        || expected.kind == Kind::Symlink
+                        || super::object::failpoint_active()
                     {
-                        let current = observe(parent, leaf)?;
-                        if !same_identity(Some(*expected), current) {
-                            return Err(WorkflowError::ChangedPath(path.clone()).into());
-                        }
-                        if current.is_some_and(|m| same_exact_meta(*expected, m)) {
-                            preimage_verified = true;
-                        }
+                        require_identity(parent, leaf, Some(*expected))?;
                     }
-                    if !preimage_verified {
-                        if !self.clean.contains_key(path)
-                            || expected.kind == Kind::Symlink
-                            || super::object::failpoint_active()
-                        {
-                            require_identity(parent, leaf, Some(*expected))?;
-                        }
-                        self.confirm_leaf_buf(path, parent, leaf, &mut hash_scratch)?;
-                    }
+                    self.confirm_leaf_buf(path, parent, leaf, &mut hash_scratch)?;
                     parent.unlink(leaf)?;
                     parent.sync_component(crate::fsx::FsyncComponent::Worktree)?;
                     failpoint("checkout.after-leaf")?;
@@ -4818,14 +4799,7 @@ impl Checkout {
                     }
                     continue;
                 }
-                #[cfg(target_os = "linux")]
-                let defer_preimage_confirm =
-                    preimage_checks_regular && !super::object::failpoint_active();
-                #[cfg(not(target_os = "linux"))]
-                let defer_preimage_confirm = false;
-                if !defer_preimage_confirm {
-                    self.confirm_leaf_buf(path, parent, leaf, scratch)?;
-                }
+                self.confirm_leaf_buf(path, parent, leaf, scratch)?;
                 write_checkout_temp_name(temp_name);
                 let mode = if change.leaf.mode == 0o100755 {
                     0o777
@@ -4847,19 +4821,7 @@ impl Checkout {
                     None
                 };
                 drop(file);
-                if defer_preimage_confirm {
-                    let current = observe(parent, leaf)?;
-                    if !same_identity(expected, current) {
-                        return Err(WorkflowError::ChangedPath(path.clone()).into());
-                    }
-                    if let (Some(exp), Some(cur)) = (expected, current)
-                        && !same_exact_meta(exp, cur)
-                    {
-                        self.confirm_leaf_buf(path, parent, leaf, scratch)?;
-                    }
-                } else {
-                    require_identity(parent, leaf, expected)?;
-                }
+                require_identity(parent, leaf, expected)?;
                 if expected.is_some() {
                     parent.replace_worktree(guard.name, leaf)?;
                 } else {
@@ -5542,11 +5504,6 @@ fn observe(wt: &Anchor, path: &[u8]) -> Result<Option<Meta>, Error> {
 
 pub(super) fn same_identity(a: Option<Meta>, b: Option<Meta>) -> bool {
     a.map(|m| (m.id, m.kind)) == b.map(|m| (m.id, m.kind))
-}
-
-#[cfg(target_os = "linux")]
-fn same_exact_meta(a: Meta, b: Meta) -> bool {
-    a.id == b.id && a.kind == b.kind && a.len == b.len && a.mtime == b.mtime && a.ctime == b.ctime
 }
 
 pub(super) fn require_identity(

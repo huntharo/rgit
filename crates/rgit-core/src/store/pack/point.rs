@@ -33,6 +33,7 @@ pub(in crate::store) struct PointIndex {
     clock_hand: usize,
     page_cap: usize,
     probe_buf: Vec<u8>,
+    probe_range: Option<(usize, usize)>,
     page_reads: usize,
     prefix_hint: Option<(usize, usize)>,
     promote_len: usize,
@@ -87,6 +88,7 @@ impl PointIndex {
             clock_hand: 0,
             page_cap: MAX_PAGES,
             probe_buf: Vec::new(),
+            probe_range: None,
             page_reads: 0,
             prefix_hint: None,
             promote_len: 0,
@@ -117,6 +119,7 @@ impl PointIndex {
             clock_hand: 0,
             page_cap,
             probe_buf: Vec::new(),
+            probe_range: None,
             page_reads: 0,
             prefix_hint: None,
             promote_len: 0,
@@ -208,6 +211,7 @@ impl PointIndex {
         self.page_used.clear();
         self.clock_hand = 0;
         self.probe_buf = Vec::new();
+        self.probe_range = None;
         self.promote_len = 0;
         Ok(())
     }
@@ -249,13 +253,16 @@ impl PointIndex {
             }
         };
         let old_key = self.pages[victim].0;
+        self.page_index.remove(&old_key);
+        self.pages[victim].0 = u64::MAX;
+        self.page_used[victim] = false;
         let mut data = std::mem::take(&mut self.pages[victim].1);
         data.resize(byte_len, 0);
         if let Err(err) = file_read_exact_at(&mut self.file, &mut data, at) {
+            data.clear();
             self.pages[victim].1 = data;
             return Err(err.into());
         }
-        self.page_index.remove(&old_key);
         self.pages[victim] = (at, data);
         self.page_used[victim] = true;
         self.page_index.insert(at, victim);
@@ -344,6 +351,33 @@ impl PointIndex {
             // buffer so hash variance around the estimate hits on the first
             // `pread64` >99% of the time without blowing the page cache.
             if hi - lo >= 1024 && !self.page_index.contains_key(&page_at) {
+                // Reuse the last centered probe window in RAM for repeated or
+                // nearby lookups without issuing a fresh `pread64` syscall.
+                if let Some((p_start, p_end)) = self.probe_range
+                    && p_start >= lo
+                    && p_end <= hi
+                    && p_end > p_start
+                {
+                    let p_len = (p_end - p_start) * width;
+                    if self.probe_buf.len() >= p_len {
+                        let first_k = &self.probe_buf[..width];
+                        let last_k = &self.probe_buf[p_len - width..p_len];
+                        if bytes >= first_k && bytes <= last_k {
+                            let (mut l, mut r) = (p_start, p_end);
+                            while l < r {
+                                let mid = l + (r - l) / 2;
+                                if &self.probe_buf[(mid - p_start) * width..][..width] < bytes {
+                                    l = mid + 1;
+                                } else {
+                                    r = mid;
+                                }
+                            }
+                            let matched = l < p_end
+                                && &self.probe_buf[(l - p_start) * width..][..width] == bytes;
+                            return Ok((l, Some(matched)));
+                        }
+                    }
+                }
                 if self.promote_len != 0 && self.page_reads >= self.promote_threshold() {
                     self.promote()?;
                     if let Some(resident) = &self.resident {
@@ -368,6 +402,7 @@ impl PointIndex {
                 if self.probe_buf.len() < byte_len {
                     self.probe_buf.resize(byte_len, 0);
                 }
+                self.probe_range = None;
                 file_read_exact_at(
                     &mut self.file,
                     &mut self.probe_buf[..byte_len],
@@ -375,6 +410,7 @@ impl PointIndex {
                 )?;
                 self.page_reads += 1;
                 let w_end = w_start + win_rows;
+                self.probe_range = Some((w_start, w_end));
                 let first_k = &self.probe_buf[..width];
                 let last_k = &self.probe_buf[(win_rows - 1) * width..byte_len];
                 if bytes <= first_k {
@@ -414,6 +450,7 @@ impl PointIndex {
                     };
                     let ws = target.clamp(lo, hi - win_rows);
                     let bl = win_rows * width;
+                    self.probe_range = None;
                     file_read_exact_at(
                         &mut self.file,
                         &mut self.probe_buf[..bl],
@@ -421,6 +458,7 @@ impl PointIndex {
                     )?;
                     self.page_reads += 1;
                     let we = ws + win_rows;
+                    self.probe_range = Some((ws, we));
                     let fk = &self.probe_buf[..width];
                     let lk = &self.probe_buf[(win_rows - 1) * width..bl];
                     if bytes <= fk {
@@ -1992,6 +2030,86 @@ mod tests {
         assert!(
             pages[3] <= pages[0] + 6,
             "PointIndex pages grew super-logarithmically: {pages:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn point_index_large_bucket_centered_probe_scaling_and_repeat_cache()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::io::Write;
+
+        let hash = HashKind::Sha1;
+        let width = hash.byte_len();
+        let mut hit_reads = Vec::new();
+        let mut miss_reads = Vec::new();
+        for &n in &[1536usize, 3072, 6144] {
+            let dir = tempfile::tempdir()?;
+            let anchor = Anchor::open(dir.path(), crate::fsx::Root::CommonDir)?;
+            let name = format!("pack-{}.idx", "11".repeat(width));
+            let mut file = File::create(dir.path().join(&name))?;
+            file.write_all(b"\xfftOc\0\0\0\x02")?;
+            // Put all `n` sorted OIDs in first-byte bucket 0x00 (`n >= 1024`).
+            for _ in 0..256 {
+                file.write_all(&(n as u32).to_be_bytes())?;
+            }
+            let mut oids = Vec::with_capacity(n);
+            for i in 0..n {
+                let mut raw = [0u8; 20];
+                raw[0] = 0x00;
+                // Uniformly spread across [0..u32::MAX] in bytes 1..5.
+                let frac = ((i as u64) * (u32::MAX as u64)) / (n as u64);
+                raw[1..5].copy_from_slice(&(frac as u32).to_be_bytes());
+                raw[19] = 0x02;
+                let oid = Oid::from_bytes(hash, &raw).map_err(Error::from)?;
+                file.write_all(oid.as_bytes())?;
+                oids.push(oid);
+            }
+            for i in 0..n {
+                file.write_all(&(i as u32).to_be_bytes())?;
+            }
+            for i in 0..n {
+                file.write_all(&((128 + i * 16) as u32).to_be_bytes())?;
+            }
+            file.write_all(&[0x11u8; 20])?;
+            file.write_all(&[0x22u8; 20])?;
+            drop(file);
+
+            let mut budget = crate::store::pack::MAX_POSITIONAL_INDEX_BYTES;
+            let mut point = PointIndex::open(&anchor, name.as_bytes(), hash, &mut budget)?;
+            let target = oids[n / 2];
+            assert!(point.contains(target)?);
+            let after_first_hit = point.page_reads;
+            assert!(
+                after_first_hit <= 2,
+                "n={n}: centered probe hit should take <=2 reads, got {after_first_hit}"
+            );
+            // Repeating the exact same lookup must reuse the cached centered probe (0 reads).
+            for _ in 0..16 {
+                assert!(point.contains(target)?);
+            }
+            assert_eq!(
+                point.page_reads, after_first_hit,
+                "n={n}: repeated centered-probe lookup must not re-read from disk"
+            );
+            hit_reads.push(after_first_hit);
+
+            // Miss between two adjacent OIDs inside the same large bucket.
+            let mut miss_raw = oids[n / 3].as_bytes().to_vec();
+            miss_raw[19] = 0x03;
+            let miss_oid = Oid::from_bytes(hash, &miss_raw).map_err(Error::from)?;
+            let before_miss = point.page_reads;
+            assert!(!point.contains(miss_oid)?);
+            let delta = point.page_reads - before_miss;
+            assert!(
+                delta <= 3,
+                "n={n}: centered probe miss should take <=3 reads, got {delta}"
+            );
+            miss_reads.push(delta);
+        }
+        assert!(
+            hit_reads[2] <= hit_reads[0] + 2 && miss_reads[2] <= miss_reads[0] + 2,
+            "large-bucket centered probes scaled super-logarithmically: hits={hit_reads:?} misses={miss_reads:?}"
         );
         Ok(())
     }

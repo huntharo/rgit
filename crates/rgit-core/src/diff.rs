@@ -969,6 +969,7 @@ impl Repository {
                     crate::status::record_clean_diff();
                     return Ok(DiffReport::default());
                 }
+                #[cfg(not(target_os = "macos"))]
                 let collect_attributes_for_dirty = |dirty_positions: &[usize]| -> Vec<IndexEntry> {
                     if dirty_positions.len() >= view.len() / 4 {
                         return collect_attributes();
@@ -3453,9 +3454,6 @@ impl<'a> ContentChecks<'a> {
         let trust = self.trust;
         let index = self.index;
         let mut result = vec![StatCheck::Read; count];
-        let mut head_done = 0usize;
-        let mut tail_done = 0usize;
-        let mut caller_dirs: Option<crate::status::DirCache<'_>> = None;
         // Cold-dentry `lstat` is blocking disk I/O rather than CPU-bound, while
         // warm RAM-cached `lstat` is hurt by spawning more threads than CPUs.
         // Probe a tiny head+tail sample (64 entries, reused in `result`) on
@@ -3463,7 +3461,7 @@ impl<'a> ContentChecks<'a> {
         // cold/evicted disk I/O (>=1.2ms) and scale up to 24 I/O workers only
         // when disk I/O actually stalls.
         #[cfg(target_os = "linux")]
-        let target_workers = if count >= 4096 {
+        let (target_workers, head_done, tail_done, caller_dirs) = if count >= 4096 {
             const PROBE_SIDE: usize = 32;
             let mut dirs = crate::status::DirCache::new(anchor);
             let probe_start = std::time::Instant::now();
@@ -3489,19 +3487,22 @@ impl<'a> ContentChecks<'a> {
                 }
             }
             let elapsed = probe_start.elapsed();
-            head_done = PROBE_SIDE;
-            tail_done = PROBE_SIDE;
-            caller_dirs = Some(dirs);
-            if elapsed >= std::time::Duration::from_micros(1_200) {
+            let workers = if elapsed >= std::time::Duration::from_micros(1_200) {
                 (count / 2048).clamp(self.workers, Self::IO_STAT_MAX_WORKERS)
             } else {
                 self.workers
-            }
+            };
+            (workers, PROBE_SIDE, PROBE_SIDE, Some(dirs))
         } else {
-            self.workers.min(count.div_ceil(1024).max(2))
+            (self.workers.min(count.div_ceil(1024).max(2)), 0, 0, None)
         };
         #[cfg(not(target_os = "linux"))]
-        let target_workers = self.workers;
+        let (target_workers, head_done, tail_done, caller_dirs): (
+            usize,
+            usize,
+            usize,
+            Option<crate::status::DirCache<'_>>,
+        ) = (self.workers, 0, 0, None);
         let rem_start = start + head_done;
         let rem_count = count - head_done - tail_done;
         // Directory-aligned chunks avoid duplicate directory opens across

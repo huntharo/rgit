@@ -311,6 +311,12 @@ fn checkout_and_switch_failpoint_recovery_and_fsck() -> Result {
             .env("RGIT_FAILPOINT", cut)
             .output()?;
         assert!(!out.status.success(), "{cmd:?} with {cut} must fail");
+        let point = cut.split(':').next().unwrap_or(cut);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains(point),
+            "{cmd:?} with {cut} must report the injected failpoint `{point}`, got stderr: {stderr}"
+        );
         assert!(
             !root.join(".git/index.lock").exists(),
             "{cmd:?} with {cut} leaked index.lock"
@@ -319,13 +325,15 @@ fn checkout_and_switch_failpoint_recovery_and_fsck() -> Result {
             !has_temp_files(root)?,
             "{cmd:?} with {cut} leaked temp checkout files"
         );
+        // HEAD has not moved in any of these three pre-ref cuts.
+        assert_eq!(
+            String::from_utf8(git(root, &["symbolic-ref", "--short", "HEAD"])?.stdout)?.trim(),
+            "main",
+            "{cmd:?} with {cut} moved HEAD prematurely"
+        );
 
         if cut == "switch.before-worktree:error" {
             // Nothing was mutated before worktree publication began.
-            assert_eq!(
-                String::from_utf8(git(root, &["symbolic-ref", "--short", "HEAD"])?.stdout)?.trim(),
-                "main"
-            );
             assert!(git(root, &["status", "--porcelain"])?.stdout.is_empty());
             // Clean retry immediately succeeds.
             let retry = rgit_subprocess(root, cmd)?;
@@ -334,8 +342,47 @@ fn checkout_and_switch_failpoint_recovery_and_fsck() -> Result {
                 "retry after {cut} failed: {}",
                 String::from_utf8_lossy(&retry.stderr)
             );
+        } else if cut == "switch.after-worktree:error" {
+            // Worktree publication already ran, while the index is still at `main`.
+            assert!(
+                root.join("g00/new000.txt").exists(),
+                "{cmd:?} with {cut} did not publish worktree before failing"
+            );
+            assert_eq!(
+                fs::read_to_string(root.join("g01/f001.txt"))?,
+                "side 1\n",
+                "{cmd:?} with {cut} did not update modified file in worktree"
+            );
+            assert!(
+                !git(root, &["diff-files", "--name-status"])?
+                    .stdout
+                    .is_empty(),
+                "{cmd:?} with {cut} unexpectedly updated index before switch.after-worktree"
+            );
+            let recover = rgit_subprocess(root, &["reset", "--hard", "side"])?;
+            assert!(
+                recover.status.success(),
+                "recovery after {cut} failed: {}",
+                String::from_utf8_lossy(&recover.stderr)
+            );
         } else {
-            // Recovery via `rgit reset --hard side` settles worktree + index cleanly.
+            // `switch.after-index:error`: both worktree and index already match `side`.
+            assert!(
+                root.join("g00/new000.txt").exists(),
+                "{cmd:?} with {cut} missing published worktree file"
+            );
+            assert!(
+                git(root, &["diff-files", "--name-status"])?
+                    .stdout
+                    .is_empty(),
+                "{cmd:?} with {cut} index did not match published worktree"
+            );
+            assert!(
+                !git(root, &["diff", "--cached", "--name-status"])?
+                    .stdout
+                    .is_empty(),
+                "{cmd:?} with {cut} did not publish updated index before switch.after-index"
+            );
             let recover = rgit_subprocess(root, &["reset", "--hard", "side"])?;
             assert!(
                 recover.status.success(),
@@ -351,5 +398,140 @@ fn checkout_and_switch_failpoint_recovery_and_fsck() -> Result {
         );
         git(root, &["fsck", "--strict", "--no-dangling"])?;
     }
+    Ok(())
+}
+
+/// Exercise a same-size, same-mtime live edit injected *after* checkout
+/// confirmation and *before* leaf publication/unlink (via `Paused::spawn`).
+#[cfg(all(feature = "failpoints", debug_assertions))]
+#[test]
+fn checkout_rejects_post_confirmation_live_edit_before_replace() -> Result {
+    use crate::lifecycle_support::crash::Paused;
+
+    let tmp = fixture("sha1")?;
+    let root = tmp.path();
+    fs::write(root.join("a_first.txt"), b"orig-a\n")?;
+    fs::write(root.join("z_last.txt"), b"orig-z\n")?;
+    git(root, &["add", "."])?;
+    git(root, &["commit", "-qm", "base"])?;
+    git(root, &["checkout", "-qb", "side"])?;
+    fs::write(root.join("a_first.txt"), b"side-a\n")?;
+    fs::write(root.join("z_last.txt"), b"side-z\n")?;
+    git(root, &["add", "-A"])?;
+    git(root, &["commit", "-qm", "side"])?;
+    git(root, &["checkout", "-q", "main"])?;
+
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_rgit"));
+    cmd.arg("-C")
+        .arg(root)
+        .args(["checkout", "side"])
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", root.join("no-global-config"));
+    let paused = Paused::spawn(&mut cmd, "checkout.before-leaf")?;
+    // Checkout has already passed `plan.confirm(wt)` and is paused before
+    // replacing the first leaf. Mutate `z_last.txt` in place with identical
+    // length and preserved mtime.
+    let target = root.join("z_last.txt");
+    let orig_mtime = fs::metadata(&target)?.modified()?;
+    let stealth = b"HACK-z\n";
+    assert_eq!(fs::read(&target)?.len(), stealth.len());
+    fs::write(&target, stealth)?;
+    fs::File::options()
+        .write(true)
+        .open(&target)?
+        .set_modified(orig_mtime)?;
+
+    let out = paused.release()?;
+    assert!(
+        !out.status.success(),
+        "checkout must refuse a post-confirmation same-size/same-mtime edit"
+    );
+    assert_eq!(
+        fs::read(&target)?,
+        stealth,
+        "post-confirmation live edit must be preserved untouched"
+    );
+    Ok(())
+}
+
+/// A corrupt loose blob in an alternate object store must still be detected
+/// during a large `--shared` checkout (never bypassed by a header-only check).
+#[test]
+fn shared_checkout_refuses_corrupt_loose_preimage_in_alternate() -> Result {
+    let origin_dir = fixture("sha1")?;
+    let origin = origin_dir.path();
+    for i in 0..160 {
+        let d = origin.join(format!("d{:02}", i % 8));
+        fs::create_dir_all(&d)?;
+        fs::write(d.join(format!("f{i:03}.txt")), format!("base-{i:04}\n"))?;
+    }
+    git(origin, &["add", "."])?;
+    git(origin, &["commit", "-qm", "base"])?;
+    git(origin, &["checkout", "-qb", "side"])?;
+    for i in 0..160 {
+        let d = origin.join(format!("d{:02}", i % 8));
+        fs::write(d.join(format!("f{i:03}.txt")), format!("side-{i:04}\n"))?;
+    }
+    git(origin, &["add", "-A"])?;
+    git(origin, &["commit", "-qm", "side"])?;
+    git(origin, &["checkout", "-q", "main"])?;
+    // Keep objects loose in origin so the alternate holds a loose preimage.
+    let target_oid = String::from_utf8(git(origin, &["rev-parse", "main:d00/f000.txt"])?.stdout)?
+        .trim()
+        .to_string();
+    let loose_path = origin
+        .join(".git/objects")
+        .join(&target_oid[..2])
+        .join(&target_oid[2..]);
+    assert!(loose_path.exists(), "expected loose blob at {loose_path:?}");
+
+    let shared_dir = tempfile::tempdir()?;
+    let shared = shared_dir.path().join("shared");
+    git(
+        origin,
+        &[
+            "clone",
+            "-q",
+            "--shared",
+            origin.to_str().ok_or("utf8")?,
+            shared.to_str().ok_or("utf8")?,
+        ],
+    )?;
+
+    // Corrupt the tail byte of the alternate loose blob (header stays intact,
+    // payload/adler32 fails authentication).
+    let mut perms = fs::metadata(&loose_path)?.permissions();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        perms.set_mode(0o644);
+        fs::set_permissions(&loose_path, perms)?;
+    }
+    #[cfg(not(unix))]
+    {
+        perms.set_readonly(false);
+        fs::set_permissions(&loose_path, perms)?;
+    }
+    let mut raw = fs::read(&loose_path)?;
+    let last = raw.len() - 1;
+    raw[last] ^= 0xff;
+    fs::write(&loose_path, &raw)?;
+
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_rgit"))
+        .arg("-C")
+        .arg(&shared)
+        .args(["checkout", "side"])
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", shared.join("no-global-config"))
+        .output()?;
+    assert!(
+        !out.status.success(),
+        "checkout must refuse a corrupt loose preimage in an alternate ODB"
+    );
+    assert_eq!(
+        fs::read_to_string(shared.join("d00/f000.txt"))?,
+        "base-0000\n",
+        "good worktree copy must remain intact when alternate preimage is corrupt"
+    );
     Ok(())
 }

@@ -650,12 +650,27 @@ impl Repository {
         objects: &mut crate::inspection::InspectionObjects,
     ) -> Result<bool, Error> {
         let mut pairs: Vec<(crate::store::Oid, u32)> = Vec::with_capacity(seeds.len());
-        for &(pos, _) in seeds {
-            let oid = known_ids
-                .iter()
-                .find_map(|&(known_pos, oid)| (known_pos == pos).then_some(oid))
-                .unwrap_or_else(|| graph.id(pos));
-            pairs.push((oid, pos));
+        if known_ids.len() <= 8 {
+            for &(pos, _) in seeds {
+                let oid = known_ids
+                    .iter()
+                    .find_map(|&(known_pos, oid)| (known_pos == pos).then_some(oid))
+                    .unwrap_or_else(|| graph.id(pos));
+                pairs.push((oid, pos));
+            }
+        } else {
+            let mut known_map: HashMap<u32, crate::store::Oid> =
+                HashMap::with_capacity(known_ids.len());
+            for &(known_pos, oid) in known_ids {
+                known_map.entry(known_pos).or_insert(oid);
+            }
+            for &(pos, _) in seeds {
+                let oid = known_map
+                    .get(&pos)
+                    .copied()
+                    .unwrap_or_else(|| graph.id(pos));
+                pairs.push((oid, pos));
+            }
         }
         // Split graph layers are each sorted independently. Sort across
         // layers too so a wide unindexed frontier needs no linear ID scans.

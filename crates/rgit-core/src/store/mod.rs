@@ -81,6 +81,7 @@ pub struct HotpathCounters {
     pub packed_refs_reads: usize,
     pub packed_refs_bytes: usize,
     pub blame_tree_scans: usize,
+    pub blame_fuzzy_comparisons: usize,
     pub index_lookup_probes: usize,
     pub inspection_commit_reads: usize,
     pub inspection_tree_reads: usize,
@@ -137,6 +138,7 @@ std::thread_local! {
             packed_refs_reads: 0,
             packed_refs_bytes: 0,
             blame_tree_scans: 0,
+            blame_fuzzy_comparisons: 0,
             index_lookup_probes: 0,
             inspection_commit_reads: 0,
             inspection_tree_reads: 0,
@@ -230,6 +232,14 @@ pub(crate) fn bump_odb_object_read(kind: ObjectKind) {
             ObjectKind::Blob => v.odb_blob_reads = v.odb_blob_reads.saturating_add(1),
             ObjectKind::Tag => {}
         }
+        c.set(v);
+    });
+}
+
+pub(crate) fn bump_blame_fuzzy_comparisons(n: usize) {
+    HOTPATH_COUNTERS.with(|c| {
+        let mut v = c.get();
+        v.blame_fuzzy_comparisons = v.blame_fuzzy_comparisons.saturating_add(n);
         c.set(v);
     });
 }

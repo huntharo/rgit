@@ -1883,6 +1883,54 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
         blooms.may_contain(oid)
     }
 
+    /// Resolve a packed-only header `(ObjectKind, uncompressed_size)` across
+    /// primary and alternate stores, refusing to shortcut when any store may
+    /// hold a loose copy of `oid` (so loose blobs in primary or alternate
+    /// stores always undergo full payload authentication).
+    pub(crate) fn read_packed_header(
+        &mut self,
+        oid: Oid,
+    ) -> Result<Option<(ObjectKind, u64)>, Error> {
+        if oid.kind() != self.db.borrow().kind {
+            return Err(Error::Malformed("object ID for this repository"));
+        }
+        if self.may_be_loose(oid) {
+            return Ok(None);
+        }
+        super::count_work(|w| w.header_lookups += 1);
+        let mut header = self.local_packed_header(oid)?;
+        for alternate in &mut self.alternates {
+            if header.is_some() {
+                break;
+            }
+            if alternate.may_be_loose(oid) {
+                return Ok(None);
+            }
+            header = alternate.local_packed_header(oid)?;
+        }
+        let Some((kind, size)) = header else {
+            return Ok(None);
+        };
+        if let Some(cap) = self.object_limit
+            && size > cap as u64
+        {
+            return Err(Error::Limit("object size"));
+        }
+        Ok(Some((kind, size)))
+    }
+
+    fn local_packed_header(&mut self, oid: Oid) -> Result<Option<(ObjectKind, u64)>, Error> {
+        self.with_points(|db, catalog| {
+            let Some(catalog) = catalog else {
+                return Ok(None);
+            };
+            let Some((slot, entry)) = catalog.lookup_entry(oid, false)? else {
+                return Ok(None);
+            };
+            catalog.resolve_header(db, slot, entry).map(Some)
+        })
+    }
+
     pub(crate) fn read_header(&mut self, oid: Oid) -> Result<(ObjectKind, u64), Error> {
         let oid = self.replacement_oid(oid)?;
         if oid.kind() != self.db.borrow().kind {
@@ -3071,6 +3119,8 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
                     };
                     let mut misses = 0;
                     let mut unique_hits = 0usize;
+                    let mut batch_seen: HashSet<OidKey, OdbKeyBuildHasher> =
+                        HashSet::with_hasher(OdbKeyBuildHasher);
                     while found.len() < BATCH {
                         // A bad record ends the run. If a wanted commit is
                         // behind it, reading that by name reports the problem.
@@ -3084,7 +3134,7 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
                             return Ok((found, None));
                         };
                         if wanted.contains(&id) {
-                            if !found.iter().any(|(seen, _)| *seen == id) {
+                            if batch_seen.insert(OidKey(id)) {
                                 unique_hits += 1;
                                 found.push((id, scratch.clone()));
                             }
@@ -3137,6 +3187,8 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
         E: From<Error>,
     {
         const LOOKAHEAD_CAP: usize = 2048;
+        const LOOKAHEAD_LINKS_CAP: usize = 4096;
+        const LOOKAHEAD_MAX_PARENTS_PER_COMMIT: usize = 8;
 
         enum RunOutcome<E> {
             Done,
@@ -3151,17 +3203,20 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
         let mut frontier: Vec<Oid> = Vec::with_capacity(seed_commits.len().max(64));
         let mut lookahead: HashMap<OidKey, SmallParents, OdbKeyBuildHasher> =
             HashMap::with_hasher(OdbKeyBuildHasher);
+        let mut lookahead_links = 0usize;
         let mut ready_expand: Vec<(Oid, SmallParents)> = Vec::new();
         let mut scratch: Vec<u8> = Vec::with_capacity(4096);
         let mut commits_visited = 0usize;
         let mut edges = 0usize;
         let mut count = 0usize;
 
+        #[allow(clippy::too_many_arguments)]
         let expand = |first_parents: SmallParents,
                       visited: &mut HashSet<OidKey, OdbKeyBuildHasher>,
                       wanted: &mut HashSet<OidKey, OdbKeyBuildHasher>,
                       frontier: &mut Vec<Oid>,
                       lookahead: &mut HashMap<OidKey, SmallParents, OdbKeyBuildHasher>,
+                      lookahead_links: &mut usize,
                       ready_expand: &mut Vec<(Oid, SmallParents)>,
                       commits_visited: &mut usize,
                       edges: &mut usize,
@@ -3187,6 +3242,8 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
                 for &parent in slice[..take].iter().rev() {
                     if visited.insert(OidKey(parent)) {
                         if let Some(cached) = lookahead.remove(&OidKey(parent)) {
+                            *lookahead_links = lookahead_links.saturating_sub(cached.len());
+                            bump_commit_run_hit();
                             ready_expand.push((parent, cached));
                         } else {
                             wanted.insert(OidKey(parent));
@@ -3206,6 +3263,7 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
                     &mut wanted,
                     &mut frontier,
                     &mut lookahead,
+                    &mut lookahead_links,
                     &mut ready_expand,
                     &mut commits_visited,
                     &mut edges,
@@ -3252,6 +3310,7 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
                         &mut wanted,
                         &mut frontier,
                         &mut lookahead,
+                        &mut lookahead_links,
                         &mut ready_expand,
                         &mut commits_visited,
                         &mut edges,
@@ -3304,6 +3363,7 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
                                 &mut wanted,
                                 &mut frontier,
                                 &mut lookahead,
+                                &mut lookahead_links,
                                 &mut ready_expand,
                                 &mut commits_visited,
                                 &mut edges,
@@ -3317,9 +3377,16 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
                                 && wanted.len() > 1
                                 && !visited.contains(&OidKey(next_id))
                                 && lookahead.len() < LOOKAHEAD_CAP
+                                && lookahead_links < LOOKAHEAD_LINKS_CAP
                                 && let Ok(parents) = parse_parents(next_id, &scratch)
                             {
-                                lookahead.insert(OidKey(next_id), parents);
+                                let plen = parents.len();
+                                if plen <= LOOKAHEAD_MAX_PARENTS_PER_COMMIT
+                                    && lookahead_links.saturating_add(plen) <= LOOKAHEAD_LINKS_CAP
+                                    && lookahead.insert(OidKey(next_id), parents).is_none()
+                                {
+                                    lookahead_links += plen;
+                                }
                             }
                             misses += 1;
                             if misses > max_misses {
@@ -3354,6 +3421,7 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
                         &mut wanted,
                         &mut frontier,
                         &mut lookahead,
+                        &mut lookahead_links,
                         &mut ready_expand,
                         &mut commits_visited,
                         &mut edges,

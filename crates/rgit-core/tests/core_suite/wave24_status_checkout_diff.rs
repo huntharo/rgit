@@ -51,7 +51,7 @@ fn deep_winget_status_uno_and_uall_scale_linearly_without_intermediate_dir_opens
     let mut uno_opens = Vec::new();
     let mut uno_lstats = Vec::new();
     let mut uall_dirs = Vec::new();
-    for leaf_dirs in [160usize, 320, 640] {
+    for leaf_dirs in [360usize, 720, 1440] {
         let tmp = build_winget_tree(leaf_dirs, "sha1")?;
         let root = tmp.path();
         let repo = Repository::discover(root)?;
@@ -126,9 +126,15 @@ fn deep_winget_status_uno_and_uall_scale_linearly_without_intermediate_dir_opens
         uno_lstats[1] <= uno_lstats[0] * 3 && uno_lstats[2] <= uno_lstats[1] * 3,
         "non-linear lstats scaling: {uno_lstats:?}"
     );
-    if uall_dirs.len() == 2 {
+    if cfg!(target_os = "linux") && std::thread::available_parallelism().is_ok_and(|n| n.get() > 1)
+    {
+        assert_eq!(
+            uall_dirs.len(),
+            3,
+            "expected all 3 qualifying sizes in uall_dirs, got {uall_dirs:?}"
+        );
         assert!(
-            uall_dirs[1] <= uall_dirs[0] * 3,
+            uall_dirs[1] <= uall_dirs[0] * 3 && uall_dirs[2] <= uall_dirs[1] * 3,
             "non-linear single-pass directory walk: {uall_dirs:?}"
         );
     }
@@ -223,6 +229,7 @@ fn clean_and_dirty_diff_stat_scale_linearly_with_targeted_attributes() -> Result
             assert_eq!(clean_perf.attribute_lookups, 0);
             assert_eq!(clean_io.file_reads, 0);
         }
+        let _ = clean_perf;
         clean_lstats.push(clean_io.lstats);
 
         // Dirty exactly 1 file and confirm only that file is read.

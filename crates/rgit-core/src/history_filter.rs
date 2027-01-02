@@ -3717,7 +3717,10 @@ impl Repository {
         }
         let mut combined_pairs: Vec<(ObjectId, [ObjectId; 2], ObjectId, [u32; 2])> = Vec::new();
         if !batched_rows.is_empty() {
-            let Some(payloads) = walker.batch_commits(&batched_rows)? else {
+            const MAX_COMMIT_BYTES: usize = 512 * 1024 * 1024;
+            let Some(payloads) =
+                walker.batch_commits(&batched_rows, &mut commit_bytes, MAX_COMMIT_BYTES)?
+            else {
                 return Ok(None);
             };
             entries.reserve(payloads.len());
@@ -3727,10 +3730,6 @@ impl Repository {
             for (((_, raw_parents), source), (id, display_parents, tree, data)) in
                 batched_rows.into_iter().zip(batched_sources).zip(payloads)
             {
-                commit_bytes = commit_bytes.saturating_add(data.len());
-                if commit_bytes > 512 * 1024 * 1024 {
-                    return Err(store_corrupt("History query limit exceeded"));
-                }
                 if combined_ctx.is_some()
                     && let [p0, p1] = *raw_parents.as_slice()
                     && let [pid0, pid1] = *display_parents.as_slice()
@@ -3783,33 +3782,42 @@ impl Repository {
             && !combined_pairs.is_empty()
             && rows.check_query().is_ok()
         {
-            // Reuse the already-open warm pack catalog to confirm unique
-            // non-merge parents exist locally (via 1-probe interpolation
-            // search, zero extra ObjectDatabase/packed-refs opens) and pull
-            // their tree OIDs straight from CDAT (zero parent commit pack
-            // decompression).
+            // Seed `known_trees` with the already-verified merge commit trees,
+            // and batch-read + verify every unique unlisted parent commit
+            // against its real commit object before trusting its tree OID
+            // (so a stale CDAT row can never hide a changed file).
             let mut known_trees = IdMap::default();
             known_trees.reserve(combined_pairs.len() * 3);
             for &(id, _, tree, _) in &combined_pairs {
                 known_trees.insert(id, tree);
             }
+            let mut verify_ids = Vec::new();
+            let mut verify_seen = IdSet::default();
+            for (_, [pid0, pid1], _, _) in combined_pairs {
+                for pid in [pid0, pid1] {
+                    if !known_trees.contains_key(&pid) && verify_seen.insert(pid) {
+                        verify_ids.push(pid);
+                    }
+                }
+            }
             let mut covered = true;
-            for (_, [pid0, pid1], _, [p0, p1]) in combined_pairs {
-                for (pid, p) in [(pid0, p0), (pid1, p1)] {
-                    if known_trees.contains_key(&pid) || (p as usize) >= rows.len() {
-                        continue;
-                    }
-                    if !walker.changes.objects.contains_local(pid)? {
-                        covered = false;
-                        break;
-                    }
-                    if let Ok(ptree) = walker.tree_cached(p) {
-                        known_trees.insert(pid, ptree);
-                    }
-                }
-                if !covered {
-                    break;
-                }
+            if !verify_ids.is_empty() {
+                let hash = self.object_hash();
+                walker
+                    .changes
+                    .objects
+                    .batch_read_exact::<Error>(&verify_ids, |_, pid, obj| {
+                        if !covered {
+                            return Ok(());
+                        }
+                        let Some((ObjectKind::Commit, data)) = obj else {
+                            covered = false;
+                            return Ok(());
+                        };
+                        let commit = Commit::parse(&data, hash)?;
+                        known_trees.insert(pid, commit.tree);
+                        Ok(())
+                    })?;
             }
             if covered {
                 *slot = Some(crate::combined_diff::CombinedContext::new(
