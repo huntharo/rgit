@@ -710,8 +710,40 @@ impl Repository {
     ) -> Result<(Vec<HistoryEntry>, crate::RenameWarning), Error> {
         options.similarity.configure_limit(self)?;
         options.similarity.with_rename_warnings(|| {
-            self.walk_with_diff_filter(revisions, options, mailmap, filter, merge)
+            self.walk_with_diff_filter(revisions, options, mailmap, filter, merge, None)
         })
+    }
+
+    /// Like [`Self::history_diff_report`], while also retaining the warm pack
+    /// reader and verified commit->tree map for raw combined merge rendering.
+    pub fn history_diff_report_with_combined(
+        &self,
+        revisions: &[&BStr],
+        mut options: HistoryOptions<'_>,
+        mailmap: Option<&crate::mailmap::Mailmap>,
+        filter: Option<&DiffFilter>,
+        merge: MergeDiff,
+    ) -> Result<
+        (
+            Vec<HistoryEntry>,
+            crate::RenameWarning,
+            Option<crate::combined_diff::CombinedContext>,
+        ),
+        Error,
+    > {
+        options.similarity.configure_limit(self)?;
+        let mut combined_ctx = None;
+        let (entries, warning) = options.similarity.with_rename_warnings(|| {
+            self.walk_with_diff_filter(
+                revisions,
+                options,
+                mailmap,
+                filter,
+                merge,
+                Some(&mut combined_ctx),
+            )
+        })?;
+        Ok((entries, warning, combined_ctx))
     }
 
     fn walk_with_diff_filter(
@@ -721,6 +753,7 @@ impl Repository {
         mailmap: Option<&crate::mailmap::Mailmap>,
         filter: Option<&DiffFilter>,
         merge: MergeDiff,
+        combined_ctx: Option<&mut Option<crate::combined_diff::CombinedContext>>,
     ) -> Result<Vec<HistoryEntry>, Error> {
         let style = options.diff;
         let merge = if merge == MergeDiff::Separate && options.walk.first_parent {
@@ -741,11 +774,12 @@ impl Repository {
         let Some(filter) = filter else {
             let mut entries = match self.bounded_history(revisions, &options, mailmap)? {
                 Some(entries) => entries,
-                None => self.history_filtered_for_log(
+                None => self.history_filtered_for_log_with_combined(
                     revisions,
                     &options,
                     mailmap,
                     merge == MergeDiff::Separate,
+                    combined_ctx,
                 )?,
             };
             if merge == MergeDiff::Separate && style != HistoryDiff::None {

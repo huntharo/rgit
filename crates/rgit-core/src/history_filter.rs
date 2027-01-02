@@ -2144,11 +2144,32 @@ impl Repository {
         mailmap: Option<&Mailmap>,
         separate: bool,
     ) -> Result<Vec<HistoryEntry>, Error> {
-        match self.history_filtered_from(revisions, options, mailmap, separate, true) {
+        self.history_filtered_for_log_with_combined(revisions, options, mailmap, separate, None)
+    }
+
+    pub(crate) fn history_filtered_for_log_with_combined(
+        &self,
+        revisions: &[&BStr],
+        options: &HistoryOptions<'_>,
+        mailmap: Option<&Mailmap>,
+        separate: bool,
+        mut combined_ctx: Option<&mut Option<crate::combined_diff::CombinedContext>>,
+    ) -> Result<Vec<HistoryEntry>, Error> {
+        match self.history_filtered_from(
+            revisions,
+            options,
+            mailmap,
+            separate,
+            true,
+            combined_ctx.as_deref_mut(),
+        ) {
             // The commits decide whenever a commit-graph row disagrees with
             // one of them, or cannot be read.
             Err(Error::Other(error)) if error.is::<crate::rev_list::StaleGraph>() => {
-                self.history_filtered_from(revisions, options, mailmap, separate, false)
+                if let Some(slot) = combined_ctx.as_deref_mut() {
+                    *slot = None;
+                }
+                self.history_filtered_from(revisions, options, mailmap, separate, false, None)
             }
             result => result,
         }
@@ -2162,6 +2183,7 @@ impl Repository {
         mailmap: Option<&Mailmap>,
         separate: bool,
         rows: bool,
+        combined_ctx: Option<&mut Option<crate::combined_diff::CombinedContext>>,
     ) -> Result<Vec<HistoryEntry>, Error> {
         let paths = options.paths;
         // Like Git, line history implies topological order (PWR-504).
@@ -2254,6 +2276,7 @@ impl Repository {
                 &mut pickaxe,
                 mailmap,
                 limits,
+                combined_ctx,
             )?
         {
             return Ok(entries);
@@ -3024,6 +3047,7 @@ impl Repository {
         pickaxe: &mut Option<HistoryPickaxe>,
         mailmap: Option<&Mailmap>,
         limits: GraphLimits,
+        mut combined_ctx: Option<&mut Option<crate::combined_diff::CombinedContext>>,
     ) -> Result<Option<Vec<HistoryEntry>>, Error> {
         let walk = &options.walk;
         let paths = options.paths;
@@ -3047,6 +3071,7 @@ impl Repository {
                 pickaxe,
                 mailmap,
                 limits,
+                None,
             )
         };
         if self.config_bool("core.commitgraph")? == Some(false) {
@@ -3103,6 +3128,7 @@ impl Repository {
                     pickaxe,
                     mailmap,
                     limits,
+                    combined_ctx.as_deref_mut(),
                 )
             },
         ) {
@@ -3229,6 +3255,7 @@ impl Repository {
         pickaxe: &mut Option<HistoryPickaxe>,
         mailmap: Option<&Mailmap>,
         limits: GraphLimits,
+        combined_ctx: Option<&mut Option<crate::combined_diff::CombinedContext>>,
     ) -> Result<Option<Vec<HistoryEntry>>, Error> {
         let walk = &options.walk;
         let limit = walk.max_count.unwrap_or(usize::MAX);
@@ -3683,11 +3710,15 @@ impl Repository {
                 }
             }
         }
+        let mut combined_pairs: Vec<(u32, [u32; 2])> = Vec::new();
         if !batched_rows.is_empty() {
             let Some(payloads) = walker.batch_commits(&batched_rows)? else {
                 return Ok(None);
             };
             entries.reserve(payloads.len());
+            if combined_ctx.is_some() {
+                combined_pairs.reserve(batched_rows.len());
+            }
             for (((pos, raw_parents), source), data) in batched_rows
                 .into_iter()
                 .zip(batched_sources)
@@ -3696,6 +3727,11 @@ impl Repository {
                 commit_bytes = commit_bytes.saturating_add(data.len());
                 if commit_bytes > 512 * 1024 * 1024 {
                     return Err(store_corrupt("History query limit exceeded"));
+                }
+                if combined_ctx.is_some()
+                    && let [p0, p1] = *raw_parents.as_slice()
+                {
+                    combined_pairs.push((pos, [p0, p1]));
                 }
                 let id = walker.graph.id(pos);
                 entries.push(HistoryEntry {
@@ -3742,6 +3778,45 @@ impl Repository {
             let db = self.inner.object_database()?;
             if !rows.covered(&db, &starts)? {
                 return Ok(None);
+            }
+        }
+        if let Some(slot) = combined_ctx
+            && !combined_pairs.is_empty()
+            && rows.check_query().is_ok()
+        {
+            let mut parent_positions: Vec<u32> = combined_pairs
+                .iter()
+                .flat_map(|(_, [p0, p1])| [*p0, *p1])
+                .filter(|&p| (p as usize) < rows.len())
+                .collect();
+            parent_positions.sort_unstable();
+            parent_positions.dedup();
+            let covered = if parent_positions.is_empty() {
+                true
+            } else {
+                let db = self.inner.object_database()?;
+                rows.covered(&db, &parent_positions)?
+            };
+            if covered {
+                let mut known_trees = IdMap::default();
+                known_trees.reserve(combined_pairs.len() * 3);
+                for (pos, [p0, p1]) in combined_pairs {
+                    if let Ok(tree) = walker.tree_cached(pos) {
+                        known_trees.insert(walker.graph.id(pos), tree);
+                    }
+                    for p in [p0, p1] {
+                        let pid = walker.graph.id(p);
+                        if !known_trees.contains_key(&pid)
+                            && let Ok(tree) = walker.tree_cached(p)
+                        {
+                            known_trees.insert(pid, tree);
+                        }
+                    }
+                }
+                *slot = Some(crate::combined_diff::CombinedContext::new(
+                    walker.changes,
+                    known_trees,
+                ));
             }
         }
         if hold {

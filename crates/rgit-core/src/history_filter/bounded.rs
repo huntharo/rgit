@@ -185,6 +185,7 @@ impl crate::Repository {
                                 &mut None,
                                 mailmap,
                                 limits,
+                                None,
                             )
                         },
                     )?
