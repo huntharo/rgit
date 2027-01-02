@@ -1,0 +1,219 @@
+name: Windows Signing and WinGet Validation
+
+# Separate manual / PR-labeled Windows Authenticode signing and WinGet portable
+# verification workflow. Kept isolated from release.yml until the Azure Trusted
+# Signing credentials are configured on the `windows-signing` GitHub environment.
+#
+# To exercise on a PR from this repository, apply the `ci:windows-signing` label.
+# To exercise manually, dispatch this workflow from GitHub Actions.
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Optional SemVer override (defaults to Cargo.toml version + -dev.<run>)
+        type: string
+        default: ""
+  pull_request:
+    types: [labeled, synchronize, reopened]
+
+permissions:
+  contents: read
+  id-token: none
+
+jobs:
+  windows-prepare:
+    name: Prepare Windows signing input
+    if: >-
+      github.event_name == 'workflow_dispatch'
+      || (
+        github.event_name == 'pull_request'
+        && github.event.pull_request.head.repo.full_name == github.repository
+        && contains(github.event.pull_request.labels.*.name, 'ci:windows-signing')
+      )
+    runs-on: windows-2025
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      id-token: none
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      package_name: ${{ steps.meta.outputs.package_name }}
+      binary_name: ${{ steps.meta.outputs.binary_name }}
+      publisher: ${{ steps.meta.outputs.publisher }}
+      winget_id: ${{ steps.meta.outputs.winget_id }}
+      signing-input-sha256: ${{ steps.archive.outputs.sha256 }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Resolve release metadata
+        id: meta
+        shell: pwsh
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $cfg = Get-Content -LiteralPath "packaging/release-config.json" -Raw | ConvertFrom-Json
+          if ([string]::IsNullOrWhiteSpace($env:INPUT_VERSION)) {
+            $base = python -c 'import tomllib, pathlib; print(tomllib.loads(pathlib.Path("Cargo.toml").read_text())["workspace"]["package"]["version"])'
+            $version = "$base-dev.$env:GITHUB_RUN_NUMBER"
+          } else {
+            $version = $env:INPUT_VERSION.Trim()
+          }
+          if ($version -notmatch '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$') {
+            throw "Invalid SemVer version: $version"
+          }
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "package_name=$($cfg.package_name)" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "binary_name=$($cfg.binary_name)" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "publisher=$($cfg.publisher)" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "winget_id=$($cfg.windows.winget_package_identifier)" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: release-x86_64-pc-windows-msvc
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Prepare pinned Microsoft TrustedSigning tools
+        shell: pwsh -NoProfile -NonInteractive -File {0}
+        run: ./scripts/release/prepare-trusted-signing.ps1 -OutputRoot signing-tools
+      - name: Build Windows x64 release binary
+        shell: bash
+        env:
+          BINARY_NAME: ${{ steps.meta.outputs.binary_name }}
+        run: |
+          set -euo pipefail
+          rustup target add x86_64-pc-windows-msvc
+          cargo build --release --locked -p rgit-cli --target x86_64-pc-windows-msvc
+          "target/x86_64-pc-windows-msvc/release/${BINARY_NAME}.exe" --version
+      - name: Stage and archive Windows signing input
+        id: archive
+        shell: pwsh
+        env:
+          BINARY_NAME: ${{ steps.meta.outputs.binary_name }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $stage = "stage/windows-x86_64"
+          New-Item -ItemType Directory -Force $stage | Out-Null
+          Copy-Item "target/x86_64-pc-windows-msvc/release/$env:BINARY_NAME.exe" "$stage/$env:BINARY_NAME.exe"
+          Copy-Item README.md, LICENSE-MIT, LICENSE-APACHE, THIRD_PARTY_LICENSES $stage
+          $archive = Join-Path $env:RUNNER_TEMP "windows-release-signing-input.tgz"
+          & tar.exe -czf $archive stage/windows-x86_64 signing-tools scripts/release packaging/release-config.json
+          if ($LASTEXITCODE -ne 0) {
+            throw "Failed to archive Windows signing input (exit code $LASTEXITCODE)."
+          }
+          $sha256 = (Get-FileHash -Algorithm SHA256 -LiteralPath $archive).Hash.ToLowerInvariant()
+          "sha256=$sha256" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "$sha256  windows-release-signing-input.tgz" | Set-Content -Path "$archive.sha256" -Encoding ascii
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: windows-release-signing-input
+          path: |
+            ${{ runner.temp }}/windows-release-signing-input.tgz
+            ${{ runner.temp }}/windows-release-signing-input.tgz.sha256
+          if-no-files-found: error
+          retention-days: 7
+
+  windows-sign:
+    name: Authenticode-sign and validate WinGet manifest
+    needs: windows-prepare
+    runs-on: windows-2025
+    timeout-minutes: 30
+    environment: windows-signing
+    permissions:
+      contents: read
+      id-token: none
+    steps:
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: windows-release-signing-input
+          path: .release-input
+      - name: Verify Windows signing input digest
+        shell: pwsh
+        env:
+          EXPECTED_SHA256: ${{ needs.windows-prepare.outputs.signing-input-sha256 }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $archive = ".release-input/windows-release-signing-input.tgz"
+          $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $archive).Hash.ToLowerInvariant()
+          if ($actual -ne $env:EXPECTED_SHA256) {
+            throw "Windows signing input digest mismatch: expected $env:EXPECTED_SHA256, got $actual."
+          }
+          $recorded = (Get-Content -LiteralPath "$archive.sha256" -Raw).Trim()
+          if ($recorded -ne "$actual  windows-release-signing-input.tgz") {
+            throw "Windows signing input checksum file mismatch."
+          }
+      - name: Expand Windows signing input
+        shell: pwsh
+        run: |
+          & tar.exe -xzf .release-input/windows-release-signing-input.tgz
+          if ($LASTEXITCODE -ne 0) {
+            throw "Failed to expand Windows signing input (exit code $LASTEXITCODE)."
+          }
+      - name: Authenticode-sign Windows binary
+        shell: pwsh -NoProfile -NonInteractive -File {0}
+        env:
+          WIN_AZURE_SIGN_PUBLISHER_NAME: ${{ vars.WIN_AZURE_SIGN_PUBLISHER_NAME }}
+          WIN_AZURE_SIGN_ENDPOINT: ${{ vars.WIN_AZURE_SIGN_ENDPOINT }}
+          WIN_AZURE_SIGN_ACCOUNT: ${{ vars.WIN_AZURE_SIGN_ACCOUNT }}
+          WIN_AZURE_SIGN_PROFILE: ${{ vars.WIN_AZURE_SIGN_PROFILE }}
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+          BINARY_NAME: ${{ needs.windows-prepare.outputs.binary_name }}
+          PUBLISHER: ${{ needs.windows-prepare.outputs.publisher }}
+        run: >-
+          ./scripts/release/sign-windows-binaries.ps1
+          -SigningToolsRoot signing-tools
+          -ExpectedPublisher "$env:PUBLISHER"
+          -BinaryPath "stage/windows-x86_64/$env:BINARY_NAME.exe"
+      - name: Package signed Windows zip and generate WinGet manifests
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.windows-prepare.outputs.version }}
+          PACKAGE_NAME: ${{ needs.windows-prepare.outputs.package_name }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          New-Item -ItemType Directory -Force dist | Out-Null
+          $zipName = "$env:PACKAGE_NAME-$env:VERSION-x86_64-pc-windows-msvc.zip"
+          $zipPath = "dist/$zipName"
+          Compress-Archive -Path "stage/windows-x86_64/*" -DestinationPath $zipPath
+          $sha256 = (Get-FileHash -Algorithm SHA256 -LiteralPath $zipPath).Hash.ToLowerInvariant()
+          "$sha256  $zipName" | Set-Content -LiteralPath "dist/SHA256SUMS.txt" -Encoding ascii
+          python scripts/release/generate-package-manifests.py `
+            --config packaging/release-config.json `
+            --checksums dist/SHA256SUMS.txt `
+            --version "$env:VERSION" `
+            --tag "v$env:VERSION" `
+            --repo "$env:GITHUB_REPOSITORY" `
+            --out-dir dist/manifests `
+            --only winget
+          if ($LASTEXITCODE -ne 0) {
+            throw "Failed to generate WinGet manifests."
+          }
+      - name: Validate WinGet manifest and loopback-install signed portable zip
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.windows-prepare.outputs.version }}
+          PACKAGE_NAME: ${{ needs.windows-prepare.outputs.package_name }}
+          BINARY_NAME: ${{ needs.windows-prepare.outputs.binary_name }}
+          PUBLISHER: ${{ needs.windows-prepare.outputs.publisher }}
+          WINGET_ID: ${{ needs.windows-prepare.outputs.winget_id }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $parts = $env:WINGET_ID.Split(".", 2)
+          $first = $parts[0].Substring(0, 1).ToLowerInvariant()
+          $manifestDir = "dist/manifests/winget/manifests/$first/$($parts[0])/$($parts[1])/$env:VERSION"
+          $zipPath = "dist/$env:PACKAGE_NAME-$env:VERSION-x86_64-pc-windows-msvc.zip"
+          ./scripts/release/verify-winget-manifest.ps1 `
+            -ManifestDir $manifestDir `
+            -ZipPath $zipPath `
+            -BinaryName $env:BINARY_NAME `
+            -PackageId $env:WINGET_ID `
+            -RequireSigned `
+            -ExpectedPublisher $env:PUBLISHER
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: signed-windows-x86_64
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 7
