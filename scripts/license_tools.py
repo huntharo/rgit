@@ -5,7 +5,6 @@ import argparse
 import hashlib
 import os
 from pathlib import Path
-import platform
 import re
 import runpy
 import subprocess
@@ -21,37 +20,25 @@ PINS = {
     "cargo-about": ("0.9.3", "8777176246e3462a9008b693a5758fb2368cc3ca", ["--features", "cli"]),
     "cargo-deny": ("0.22.3", "112307bfd6832d5a2c2758db0b909ad9a6c9afd1", []),
 }
-OS_ALIASES = {
-    "darwin": "macos",
-    "linux": "linux",
-    "win32": "windows",
-    "windows": "windows",
-}
-ARCH_ALIASES = {
-    "amd64": "x64",
-    "x86_64": "x64",
-    "x64": "x64",
-    "aarch64": "arm64",
-    "arm64": "arm64",
-    "i386": "x86",
-    "i686": "x86",
-    "x86": "x86",
-}
+TARGET_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 
 
-def _platform_token(value, aliases, fallback):
-    token = re.sub(r"[^a-z0-9_]+", "-", value.strip().lower()).strip("-")
-    if not token:
-        return fallback
-    return aliases.get(token, token)
-
-
-def host_platform():
-    # Match the CI cache key's OS and architecture dimensions so a checkout
-    # shared across hosts never reuses an executable built for another host.
-    os_name = _platform_token(platform.system() or sys.platform, OS_ALIASES, "unknown-os")
-    arch = _platform_token(platform.machine(), ARCH_ALIASES, "unknown-arch")
-    return f"{os_name}-{arch}"
+def host_target(env):
+    # Query rustc so the cache path, receipt, and explicit --target flag match
+    # Cargo's actual build target even when Python's architecture differs
+    # (for example x86_64 Python under Rosetta with an ARM64 Rust toolchain).
+    rustc = (env.get("RUSTC") or "").strip() or "rustc"
+    output = subprocess.run(
+        [rustc, "-vV"],
+        cwd=ROOT, env=env, capture_output=True, text=True, check=True,
+    ).stdout
+    for line in output.splitlines():
+        if line.startswith("host:"):
+            target = line.partition(":")[2].strip()
+            if target and target not in {".", ".."} and TARGET_RE.fullmatch(target):
+                return target
+            break
+    sys.exit("rustc -vV did not report a valid host target")
 
 
 def tool_env():
@@ -67,27 +54,28 @@ def executable(binary):
     return not binary.is_symlink() and binary.is_file() and os.access(binary, os.X_OK)
 
 
-def receipt(binary, package, host):
+def receipt(binary, package, target):
     with binary.open("rb") as stream:
         digest = hashlib.file_digest(stream, "sha256").hexdigest()
-    return f"{package}\n{host}\n{digest}\n".encode()
+    return f"{package}\n{target}\n{digest}\n".encode()
 
 
 def tool(name, env):
     version, rev, features = PINS[name]
     url = f"https://github.com/huntharo/{name}.git"
     package = f"{name} {version} (git+{url}?rev={rev}#{rev})"
-    host = host_platform()
-    # Keep each host platform and revision isolated so another host or an older
+    target = host_target(env)
+    # Keep each host target and revision isolated so another host or an older
     # invocation cannot satisfy or overwrite a verified binary path.
-    cache = TOOLS / host / rev
-    binary = cache / (name + (".exe" if os.name == "nt" else ""))
+    cache = TOOLS / target / rev
+    suffix = ".exe" if os.name == "nt" or "-windows-" in target else ""
+    binary = cache / (name + suffix)
     stamp = cache / f"{name}.receipt"
     if (
         executable(binary)
         and not stamp.is_symlink()
         and stamp.is_file()
-        and stamp.read_bytes() == receipt(binary, package, host)
+        and stamp.read_bytes() == receipt(binary, package, target)
     ):
         return binary
 
@@ -98,7 +86,8 @@ def tool(name, env):
         install = Path(directory)
         subprocess.run(
             ["cargo", "install", "--locked", "--git", url, "--rev", rev,
-             "--root", install, "--target-dir", ROOT / ".local/license-build" / host / "target",
+             "--target", target,
+             "--root", install, "--target-dir", ROOT / ".local/license-build" / target / "target",
              "--bin", name, *features, name],
             cwd=ROOT, env=env, stdout=sys.stderr, check=True,
         )
@@ -110,7 +99,7 @@ def tool(name, env):
         if bins != [binary.name]:
             sys.exit(f"Cargo did not install the expected {package}")
         new_stamp = install / stamp.name
-        new_stamp.write_bytes(receipt(built, package, host))
+        new_stamp.write_bytes(receipt(built, package, target))
         cache.mkdir(parents=True, exist_ok=True)
         built.replace(binary)
         new_stamp.replace(stamp)
