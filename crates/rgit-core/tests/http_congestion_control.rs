@@ -18,12 +18,14 @@ use std::{
     time::Duration,
 };
 
+#[cfg(target_os = "linux")]
+use rgit_core::transport::current_tcp_congestion;
 use rgit_core::{
     BStr, ObjectId, Repository,
     transport::{
         self, CloneMode, CloneOptions, FetchOptions, HttpCongestionControl, Options, PushOptions,
-        PushRef, TransportRepository, apply_tcp_congestion, clone, clone_with_mode,
-        current_tcp_congestion, fetch_with, ls_remote, measure_http_transport_work, push_with,
+        PushRef, TransportRepository, apply_tcp_congestion, clone, clone_with_mode, fetch_with,
+        ls_remote, measure_http_transport_work, push_with,
         server::{HttpBackendEnv, ReceiveHook, ReceiveHookCall, ReceiveHooks, http_backend},
     },
     write::{self, CommitRequest, InitOptions, ObjectFormat, RefFormat, Signature},

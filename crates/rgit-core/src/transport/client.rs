@@ -4,7 +4,7 @@ use std::{
     io::{self, Read, Write},
     net::{SocketAddr, TcpStream},
     sync::{
-        Arc, OnceLock, Weak,
+        Arc, Mutex, OnceLock, PoisonError, Weak,
         atomic::{AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
@@ -12,6 +12,7 @@ use std::{
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use rgit_kernel::transport::{Refusal, Scheme, scheme};
+use rustls::{ClientConnection, StreamOwned};
 use ureq::{
     Timeout,
     http::{Uri, header},
@@ -20,17 +21,22 @@ use ureq::{
         resolver::{DefaultResolver, ResolvedSocketAddrs},
         transport::{
             Buffers, ConnectionDetails, Connector, Either, LazyBuffers, NextTimeout,
-            RustlsConnector, ShutdownHandle, Transport as HttpTransport,
+            ShutdownHandle, Transport as HttpTransport,
             time::{Duration as UreqDuration, Instant as UreqInstant},
         },
     },
 };
 
 use super::{
-    Cancellation, Error, HttpCredential, Options, Repository, SshService as Service, ssh::Ssh,
+    Cancellation, Error, HttpCredential, Options, Repository, SshService as Service,
+    h2::{self, H2Pool, HttpVersion, PoolOutcome, PreconnectedTlsTransport, TlsConfigs},
+    ssh::Ssh,
 };
 
 const TIMEOUT: Duration = Duration::from_secs(15);
+const READ_TIMEOUT: Duration = Duration::from_secs(180);
+const GLOBAL_TIMEOUT: Duration = Duration::from_secs(600);
+const USER_AGENT: &str = concat!("rgit/", env!("CARGO_PKG_VERSION"));
 const MAX_CONGESTION_NAME_LEN: usize = 64;
 const SUPPORTS_PER_SOCKET_CONGESTION: bool = cfg!(any(
     target_os = "linux",
@@ -183,7 +189,7 @@ pub fn measure_http_transport_work<T>(f: impl FnOnce() -> T) -> (T, HttpTranspor
     (value, recorded)
 }
 
-fn record_tcp_connect() {
+pub(super) fn record_tcp_connect() {
     TCP_CONNECTS.fetch_add(1, Ordering::Relaxed);
     THREAD_TRANSPORT_WORK.with(|slot| {
         if let Some(work) = slot.borrow_mut().as_mut() {
@@ -348,6 +354,40 @@ pub(super) fn is_extra_header(entry: &crate::store::config::Entry) -> bool {
     entry.section.as_ref() == b"http" && entry.name == b"extraheader"
 }
 
+pub(super) fn is_http_version(entry: &crate::store::config::Entry) -> bool {
+    entry.section.as_ref() == b"http" && entry.name == b"version"
+}
+
+/// Resolve `http.version` and `http.<url>.version` with longest-prefix URL matching.
+/// Matches Git's case-sensitive `HTTP/2` / `HTTP/1.1` values; unknown values fall back to Auto.
+pub(super) fn resolve_http_version<'a>(
+    uri: &Uri,
+    entries: impl Iterator<Item = &'a crate::store::config::Entry>,
+) -> HttpVersion {
+    let mut best_rank = 0usize;
+    let mut selected: Option<&[u8]> = None;
+    for entry in entries {
+        if !is_http_version(entry) {
+            continue;
+        }
+        let rank = if let Some(scope) = &entry.subsection {
+            let Some(rank) = header_scope(uri, scope) else {
+                continue;
+            };
+            rank
+        } else {
+            0
+        };
+        if rank >= best_rank {
+            best_rank = rank;
+            selected = entry.value.as_deref();
+        }
+    }
+    selected
+        .and_then(HttpVersion::parse)
+        .unwrap_or(HttpVersion::Auto)
+}
+
 fn header_scope(uri: &Uri, scope: &[u8]) -> Option<usize> {
     let prefix = parse_http_uri(scope, true).ok()?;
     let default_port = if uri.scheme_str() == Some("https") {
@@ -499,6 +539,13 @@ impl<'a> Connection<'a> {
                     return Err(Refusal::UntrustedRepository.into());
                 }
                 http.extra = extra_headers(&uri, &config)?;
+                http.http_version = if !config.is_empty() {
+                    resolve_http_version(&uri, config.iter().map(|s| &s.entry))
+                } else if let Some(repo) = repo {
+                    resolve_http_version(&uri, super::configuration(repo))
+                } else {
+                    HttpVersion::Auto
+                };
                 if options.credential_runner.is_some()
                     && options.http_credential.is_none()
                     && !http.extra.contains_key(header::AUTHORIZATION)
@@ -512,6 +559,19 @@ impl<'a> Connection<'a> {
                         return Err(Refusal::UntrustedRepository.into());
                     }
                     http.helper = super::credential::Exchange::new(&uri, &config)?;
+                }
+                http.version_settings = config
+                    .iter()
+                    .filter(|s| is_http_version(&s.entry))
+                    .map(|s| s.entry.clone())
+                    .collect();
+                if http.version_settings.is_empty()
+                    && let Some(repo) = repo
+                {
+                    http.version_settings = super::configuration(repo)
+                        .filter(|e| is_http_version(e))
+                        .cloned()
+                        .collect();
                 }
                 http.extra_settings = config
                     .into_iter()
@@ -558,6 +618,8 @@ pub(super) struct Http<'a> {
     authorization: Option<header::HeaderValue>,
     extra: header::HeaderMap,
     extra_settings: Vec<crate::store::config_stack::Setting>,
+    version_settings: Vec<crate::store::config::Entry>,
+    http_version: HttpVersion,
     helper: Option<super::credential::Exchange>,
     tried_helper: bool,
     pending_helper: bool,
@@ -611,6 +673,8 @@ impl<'a> Http<'a> {
             authorization,
             extra: header::HeaderMap::new(),
             extra_settings: Vec::new(),
+            version_settings: Vec::new(),
+            http_version: HttpVersion::Auto,
             helper: None,
             tried_helper: false,
             pending_helper: false,
@@ -652,7 +716,9 @@ impl<'a> Http<'a> {
                 "redirect changed Smart Git discovery route",
             ))?
             .to_owned();
-        let extra = extra_headers(&http_uri(base.as_bytes())?, &self.extra_settings)?;
+        let base_uri = http_uri(base.as_bytes())?;
+        let extra = extra_headers(&base_uri, &self.extra_settings)?;
+        self.http_version = resolve_http_version(&base_uri, self.version_settings.iter());
         self.extra = extra;
         self.base = base;
         Ok(target)
@@ -661,21 +727,20 @@ impl<'a> Http<'a> {
     pub(super) fn request(
         &mut self,
         service: Service,
-        request: Option<&[u8]>,
+        request: Option<Vec<u8>>,
     ) -> Result<impl Read + use<>, Error> {
         let service_name = service.name();
         let advertisement = format!("/info/refs?service={service_name}");
-        let path = if request.is_some() {
+        let is_post = request.is_some();
+        let body = request.map(Arc::new);
+        let idempotent = !is_post || matches!(service, Service::Upload);
+        let path = if is_post {
             format!("/{service_name}")
         } else {
             advertisement.clone()
         };
         let mut url = format!("{}{path}", self.base);
-        let content = if request.is_some() {
-            "result"
-        } else {
-            "advertisement"
-        };
+        let content = if is_post { "result" } else { "advertisement" };
         let mut redirects = 0;
         loop {
             self.options.cancellation.check()?;
@@ -688,24 +753,25 @@ impl<'a> Http<'a> {
             {
                 headers.insert("git-protocol", header::HeaderValue::from_static(version));
             }
-            let agent = self.agent.get();
-            let response = if let Some(data) = request {
-                let mime = format!("application/x-{service_name}-request");
-                let mut request = agent.post(&url).header(header::CONTENT_TYPE, mime);
-                request
-                    .headers_mut()
-                    .ok_or(Refusal::InvalidUrl)?
-                    .extend(headers);
-                request.send(data)?
+            let method = if is_post {
+                let mime =
+                    header::HeaderValue::from_str(&format!("application/x-{service_name}-request"))
+                        .map_err(|_| Error::Protocol("invalid Smart Git Content-Type"))?;
+                headers.insert(header::CONTENT_TYPE, mime);
+                "POST"
             } else {
-                let mut request = agent.get(&url);
-                request
-                    .headers_mut()
-                    .ok_or(Refusal::InvalidUrl)?
-                    .extend(headers);
-                request.call()?
+                "GET"
             };
-            let status = response.status().as_u16();
+            let response = self.agent.send(
+                method,
+                &url,
+                &headers,
+                body.clone(),
+                idempotent,
+                self.http_version,
+                &self.options.cancellation,
+            )?;
+            let status = response.status;
             if status == 401
                 && let (Some(exchange), Some(runner)) =
                     (&mut self.helper, self.options.credential_runner.as_deref())
@@ -742,11 +808,11 @@ impl<'a> Http<'a> {
                 }
                 redirects += 1;
                 let location = response
-                    .headers()
+                    .headers
                     .get(header::LOCATION)
                     .and_then(|v| v.to_str().ok())
                     .ok_or(Error::Protocol("invalid redirect Location"))?;
-                url = self.redirect(&url, location, &advertisement, request.is_some())?;
+                url = self.redirect(&url, location, &advertisement, is_post)?;
                 continue;
             }
             if status != 200 {
@@ -754,7 +820,7 @@ impl<'a> Http<'a> {
             }
             let expected = format!("application/x-{service_name}-{content}");
             if response
-                .headers()
+                .headers
                 .get(header::CONTENT_TYPE)
                 .and_then(|v| v.to_str().ok())
                 .and_then(|v| v.split(';').next())
@@ -770,81 +836,324 @@ impl<'a> Http<'a> {
                 exchange.notify(runner, super::CredentialOperation::Store)?;
                 self.pending_helper = false;
             }
-            return Ok(response.into_body().into_reader());
+            return Ok(response.body);
         }
     }
+}
+
+pub(super) struct HttpResponse {
+    pub(super) status: u16,
+    pub(super) headers: header::HeaderMap,
+    pub(super) body: HttpBody,
+}
+
+pub(super) enum HttpBody {
+    Ureq(Box<dyn Read + Send + 'static>),
+    H2(h2::conn::H2BodyReader),
+}
+
+impl Read for HttpBody {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::Ureq(reader) => reader.read(buf),
+            Self::H2(reader) => reader.read(buf),
+        }
+    }
+}
+
+pub(super) struct SpecificHttps {
+    roots_der: Option<Vec<Vec<u8>>>,
+    congestion: HttpCongestionControl,
+    tls: OnceLock<Result<TlsConfigs, rustls::Error>>,
+    h2: H2Pool,
 }
 
 pub(super) enum HttpAgent {
     PlatformAuto,
     PlatformOsDefault,
-    Specific(ureq::Agent),
+    Specific {
+        agent: ureq::Agent,
+        https: Option<Arc<SpecificHttps>>,
+    },
 }
 
 static PLATFORM_AGENT: OnceLock<ureq::Agent> = OnceLock::new();
 static PLATFORM_OS_DEFAULT_AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+static PLATFORM_H2_POOL_AUTO: OnceLock<H2Pool> = OnceLock::new();
+static PLATFORM_H2_POOL_OS_DEFAULT: OnceLock<H2Pool> = OnceLock::new();
+
+fn platform_tls() -> Result<&'static TlsConfigs, rustls::Error> {
+    h2::platform_tls(|| {
+        TLS_INITS.fetch_add(1, Ordering::Relaxed);
+        #[cfg(test)]
+        {
+            PLATFORM_CONFIG_BUILDS.fetch_add(1, Ordering::Relaxed);
+            PLATFORM_TLS_INITS.fetch_add(1, Ordering::Relaxed);
+        }
+    })
+}
 
 impl HttpAgent {
     pub(super) fn new(options: &Options, mode: Scheme, congestion: HttpCongestionControl) -> Self {
         let effective = effective_congestion(congestion);
         if mode == Scheme::Http {
-            HttpAgent::Specific(plain_http_agent(effective))
+            HttpAgent::Specific {
+                agent: plain_http_agent(effective),
+                https: None,
+            }
         } else if options.https_roots.is_empty() {
             match effective {
                 HttpCongestionControl::Auto => HttpAgent::PlatformAuto,
                 HttpCongestionControl::OsDefault => HttpAgent::PlatformOsDefault,
                 HttpCongestionControl::Algorithm(_) => {
-                    HttpAgent::Specific(https_agent(RootCerts::PlatformVerifier, effective, false))
+                    let https = Arc::new(SpecificHttps {
+                        roots_der: None,
+                        congestion: effective.clone(),
+                        tls: OnceLock::new(),
+                        h2: H2Pool::new(),
+                    });
+                    HttpAgent::Specific {
+                        agent: https_agent_with_shared_tls(
+                            RootCerts::PlatformVerifier,
+                            TlsSource::Platform,
+                            effective,
+                        ),
+                        https: Some(https),
+                    }
                 }
             }
         } else {
-            let roots = options
+            let roots: RootCerts = options
                 .https_roots
                 .iter()
                 .map(|der| Certificate::from_der(der).to_owned())
                 .into();
-            HttpAgent::Specific(https_agent(roots, effective, false))
+            let https = Arc::new(SpecificHttps {
+                roots_der: Some(options.https_roots.clone()),
+                congestion: effective.clone(),
+                tls: OnceLock::new(),
+                h2: H2Pool::new(),
+            });
+            HttpAgent::Specific {
+                agent: https_agent_with_shared_tls(
+                    roots,
+                    TlsSource::Specific(Arc::clone(&https)),
+                    effective,
+                ),
+                https: Some(https),
+            }
         }
     }
 
     pub(super) fn get(&self) -> &ureq::Agent {
         match self {
             Self::PlatformAuto => PLATFORM_AGENT.get_or_init(|| {
-                https_agent(
+                https_agent_with_shared_tls(
                     RootCerts::PlatformVerifier,
+                    TlsSource::Platform,
                     HttpCongestionControl::Auto,
-                    true,
                 )
             }),
             Self::PlatformOsDefault => PLATFORM_OS_DEFAULT_AGENT.get_or_init(|| {
-                https_agent(
+                https_agent_with_shared_tls(
                     RootCerts::PlatformVerifier,
+                    TlsSource::Platform,
                     HttpCongestionControl::OsDefault,
-                    true,
                 )
             }),
-            Self::Specific(agent) => agent,
+            Self::Specific { agent, .. } => agent,
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn send(
+        &self,
+        method: &str,
+        url: &str,
+        headers: &header::HeaderMap,
+        body: Option<Arc<Vec<u8>>>,
+        idempotent: bool,
+        version: HttpVersion,
+        cancel: &Cancellation,
+    ) -> Result<HttpResponse, Error> {
+        cancel.check()?;
+        let global_deadline = std::time::Instant::now() + GLOBAL_TIMEOUT;
+        let uri: Uri = url.parse().map_err(|_| Refusal::InvalidUrl)?;
+        let is_https = uri.scheme_str() == Some("https");
+        if is_https && version != HttpVersion::Http11 {
+            let pool_outcome = match self {
+                Self::PlatformAuto => {
+                    let pool = PLATFORM_H2_POOL_AUTO.get_or_init(H2Pool::new);
+                    pool.request(
+                        method,
+                        &uri,
+                        headers,
+                        body.clone(),
+                        idempotent,
+                        USER_AGENT,
+                        || platform_tls().map(|c| Arc::clone(&c.h2)),
+                        &HttpCongestionControl::Auto,
+                        cancel,
+                        TIMEOUT,
+                        READ_TIMEOUT,
+                        global_deadline,
+                    )?
+                }
+                Self::PlatformOsDefault => {
+                    let pool = PLATFORM_H2_POOL_OS_DEFAULT.get_or_init(H2Pool::new);
+                    pool.request(
+                        method,
+                        &uri,
+                        headers,
+                        body.clone(),
+                        idempotent,
+                        USER_AGENT,
+                        || platform_tls().map(|c| Arc::clone(&c.h2)),
+                        &HttpCongestionControl::OsDefault,
+                        cancel,
+                        TIMEOUT,
+                        READ_TIMEOUT,
+                        global_deadline,
+                    )?
+                }
+                Self::Specific {
+                    https: Some(specific),
+                    ..
+                } => specific.h2.request(
+                    method,
+                    &uri,
+                    headers,
+                    body.clone(),
+                    idempotent,
+                    USER_AGENT,
+                    || match &specific.roots_der {
+                        None => platform_tls().map(|c| Arc::clone(&c.h2)),
+                        Some(roots_der) => specific
+                            .tls
+                            .get_or_init(|| {
+                                TLS_INITS.fetch_add(1, Ordering::Relaxed);
+                                h2::custom_tls(roots_der)
+                            })
+                            .as_ref()
+                            .map(|c| Arc::clone(&c.h2))
+                            .map_err(Clone::clone),
+                    },
+                    &specific.congestion,
+                    cancel,
+                    TIMEOUT,
+                    READ_TIMEOUT,
+                    global_deadline,
+                )?,
+                Self::Specific { https: None, .. } => PoolOutcome::FallbackHttp11(None),
+            };
+            match pool_outcome {
+                PoolOutcome::H2(resp) => {
+                    return Ok(HttpResponse {
+                        status: resp.status,
+                        headers: resp.headers,
+                        body: HttpBody::H2(resp.body),
+                    });
+                }
+                PoolOutcome::FallbackHttp11(Some(preconnected)) => {
+                    let oneshot = preconnected_agent(*preconnected);
+                    return send_via_ureq(
+                        &oneshot,
+                        method,
+                        url,
+                        headers,
+                        body.as_deref().map(Vec::as_slice),
+                    );
+                }
+                PoolOutcome::FallbackHttp11(None) => {}
+            }
+        }
+        send_via_ureq(
+            self.get(),
+            method,
+            url,
+            headers,
+            body.as_deref().map(Vec::as_slice),
+        )
+    }
+}
+
+fn send_via_ureq(
+    agent: &ureq::Agent,
+    method: &str,
+    url: &str,
+    headers: &header::HeaderMap,
+    body: Option<&[u8]>,
+) -> Result<HttpResponse, Error> {
+    let response = match (method, body) {
+        ("POST", Some(data)) => {
+            let mut req = agent.post(url);
+            req.headers_mut()
+                .ok_or(Refusal::InvalidUrl)?
+                .extend(headers.clone());
+            req.send(data)?
+        }
+        ("HEAD", None) => {
+            let mut req = agent.head(url);
+            req.headers_mut()
+                .ok_or(Refusal::InvalidUrl)?
+                .extend(headers.clone());
+            req.call()?
+        }
+        ("GET", None) => {
+            let mut req = agent.get(url);
+            req.headers_mut()
+                .ok_or(Refusal::InvalidUrl)?
+                .extend(headers.clone());
+            req.call()?
+        }
+        _ => return Err(Error::Protocol("unsupported HTTP method")),
+    };
+    let status = response.status().as_u16();
+    let resp_headers = response.headers().clone();
+    let reader = response.into_body().into_reader();
+    Ok(HttpResponse {
+        status,
+        headers: resp_headers,
+        body: HttpBody::Ureq(Box::new(reader)),
+    })
+}
+
+fn preconnected_agent(stream: StreamOwned<ClientConnection, std::net::TcpStream>) -> ureq::Agent {
+    let config = base_ureq_config(RootCerts::new_with_certs(&[]));
+    ureq::Agent::with_parts(
+        config,
+        OneShotTlsConnector {
+            stream: Mutex::new(Some(stream)),
+        },
+        DefaultResolver::default(),
+    )
+}
+
+#[derive(Debug)]
+struct OneShotTlsConnector {
+    stream: Mutex<Option<StreamOwned<ClientConnection, std::net::TcpStream>>>,
+}
+
+impl Connector<()> for OneShotTlsConnector {
+    type Out = PreconnectedTlsTransport;
+
+    fn connect(
+        &self,
+        _details: &ConnectionDetails<'_>,
+        _transport: Option<()>,
+    ) -> Result<Option<Self::Out>, ureq::Error> {
+        let stream = self
+            .stream
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+            .ok_or_else(|| ureq::Error::Io(io::Error::other("preconnected TLS stream consumed")))?;
+        Ok(Some(PreconnectedTlsTransport::new(stream)))
     }
 }
 
 fn plain_http_agent(congestion: HttpCongestionControl) -> ureq::Agent {
-    let config = ureq::Agent::config_builder()
-        .max_redirects(0)
-        .max_idle_connections_per_host(super::bundle_uri::MAX_CONNECTIONS)
-        .http_status_as_error(false)
-        .proxy(None)
-        .timeout_global(Some(Duration::from_secs(600)))
-        .timeout_per_read(Some(Duration::from_secs(180)))
-        .timeout_per_write(Some(TIMEOUT))
-        .timeout_connect(Some(TIMEOUT))
-        .timeout_resolve(Some(TIMEOUT))
-        .tls_config(
-            TlsConfig::builder()
-                .root_certs(RootCerts::new_with_certs(&[]))
-                .build(),
-        )
-        .build();
+    let config = base_ureq_config(RootCerts::new_with_certs(&[]));
     ureq::Agent::with_parts(
         config,
         ().chain(CongestionTcpConnector::new(congestion)),
@@ -852,23 +1161,47 @@ fn plain_http_agent(congestion: HttpCongestionControl) -> ureq::Agent {
     )
 }
 
-fn https_agent(
+fn base_ureq_config(roots: RootCerts) -> ureq::config::Config {
+    ureq::Agent::config_builder()
+        .max_redirects(0)
+        // Bundle range workers can each resume an established connection.
+        .max_idle_connections_per_host(super::bundle_uri::MAX_CONNECTIONS)
+        .http_status_as_error(false)
+        .proxy(None)
+        .timeout_global(Some(GLOBAL_TIMEOUT))
+        // A server may be preparing a large pack without sideband progress.
+        .timeout_per_read(Some(READ_TIMEOUT))
+        .timeout_per_write(Some(TIMEOUT))
+        .timeout_connect(Some(TIMEOUT))
+        .timeout_resolve(Some(TIMEOUT))
+        .tls_config(TlsConfig::builder().root_certs(roots).build())
+        .build()
+}
+
+#[derive(Clone)]
+enum TlsSource {
+    Platform,
+    Specific(Arc<SpecificHttps>),
+}
+
+impl fmt::Debug for TlsSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Platform => f.write_str("Platform"),
+            Self::Specific(_) => f.write_str("Specific"),
+        }
+    }
+}
+
+fn https_agent_with_shared_tls(
     roots: RootCerts,
+    source: TlsSource,
     congestion: HttpCongestionControl,
-    shared_platform: bool,
 ) -> ureq::Agent {
-    #[cfg(not(test))]
-    let _ = shared_platform;
-    let connector = TlsInitialization {
-        #[cfg(test)]
-        platform: shared_platform,
-        inner: RustlsConnector::default(),
-        initialized: OnceLock::new(),
-    };
-    let connector = ().chain(CongestionTcpConnector::new(congestion)).chain(connector);
+    let config = base_ureq_config(roots);
     ureq::Agent::with_parts(
-        http_config(roots, shared_platform),
-        connector,
+        config,
+        SharedH1TlsConnector { source, congestion },
         DefaultResolver::default(),
     )
 }
@@ -878,36 +1211,6 @@ static TLS_INITS: AtomicUsize = AtomicUsize::new(0);
 /// Number of lazy TLS connector initializations in this process.
 pub fn tls_initializations() -> usize {
     TLS_INITS.load(Ordering::Relaxed)
-}
-
-fn http_config(roots: RootCerts, shared_platform: bool) -> ureq::config::Config {
-    #[cfg(not(test))]
-    let _ = shared_platform;
-    #[cfg(test)]
-    if shared_platform {
-        PLATFORM_CONFIG_BUILDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    }
-    #[expect(deprecated, reason = "ring supports classical TLS key exchange only")]
-    let provider = rustls::crypto::ring::default_provider();
-    ureq::Agent::config_builder()
-        .max_redirects(0)
-        // Bundle range workers can each resume an established connection.
-        .max_idle_connections_per_host(super::bundle_uri::MAX_CONNECTIONS)
-        .http_status_as_error(false)
-        .proxy(None)
-        .timeout_global(Some(Duration::from_secs(600)))
-        // A server may be preparing a large pack without sideband progress.
-        .timeout_per_read(Some(Duration::from_secs(180)))
-        .timeout_per_write(Some(TIMEOUT))
-        .timeout_connect(Some(TIMEOUT))
-        .timeout_resolve(Some(TIMEOUT))
-        .tls_config(
-            TlsConfig::builder()
-                .root_certs(roots)
-                .unversioned_rustls_crypto_provider(Arc::new(provider))
-                .build(),
-        )
-        .build()
 }
 
 /// TCP connector that applies best-effort client-socket congestion control
@@ -1268,51 +1571,72 @@ fn probe_tcp_stream(mut stream: &TcpStream) -> io::Result<bool> {
     Ok(open)
 }
 
+/// Shared TLS connector for HTTP/1.1 HTTPS fallback that reuses the exact same
+/// single `OnceLock` platform/custom `ClientConfig` (with `alpn = ["http/1.1"]`).
 #[derive(Debug)]
-struct TlsInitialization {
-    #[cfg(test)]
-    platform: bool,
-    inner: RustlsConnector,
-    initialized: OnceLock<Result<(), rustls::Error>>,
+struct SharedH1TlsConnector {
+    source: TlsSource,
+    congestion: HttpCongestionControl,
 }
 
-impl<In: HttpTransport> Connector<In> for TlsInitialization {
-    type Out = <RustlsConnector as Connector<In>>::Out;
+impl Connector<()> for SharedH1TlsConnector {
+    type Out = PreconnectedTlsTransport;
 
     fn connect(
         &self,
         details: &ConnectionDetails<'_>,
-        mut transport: Option<In>,
+        _transport: Option<()>,
     ) -> Result<Option<Self::Out>, ureq::Error> {
-        // Request-level TLS settings bypass ureq's agent config cache.
         if details.request_level {
             return Err(ureq::Error::Tls(
                 "platform verification requires agent-level TLS settings",
             ));
         }
-        // ureq 3.6 can build its TLS config concurrently on a cold connector.
-        // Let the first connection complete TLS setup before allowing other handshakes.
-        let mut first = None;
-        let initialized = self.initialized.get_or_init(|| {
-            TLS_INITS.fetch_add(1, Ordering::Relaxed);
-            #[cfg(test)]
-            if self.platform {
-                PLATFORM_TLS_INITS.fetch_add(1, Ordering::Relaxed);
-            }
-            let connected = self.inner.connect(details, transport.take());
-            let initialized = match &connected {
-                // ureq returns setup errors directly and handshake errors as I/O errors.
-                Err(ureq::Error::Rustls(error)) => Err(error.clone()),
-                _ => Ok(()),
-            };
-            first = Some(connected);
-            initialized
-        });
-        if let Some(connected) = first {
-            return connected;
+        let authority = details
+            .uri
+            .authority()
+            .ok_or(ureq::Error::Tls("missing HTTPS authority"))?;
+        let host = authority.host();
+        let port = authority.port_u16().unwrap_or(443);
+        let cfg = match &self.source {
+            TlsSource::Platform => platform_tls()
+                .map(|c| Arc::clone(&c.h1))
+                .map_err(ureq::Error::Rustls)?,
+            TlsSource::Specific(specific) => match &specific.roots_der {
+                None => platform_tls()
+                    .map(|c| Arc::clone(&c.h1))
+                    .map_err(ureq::Error::Rustls)?,
+                Some(roots_der) => specific
+                    .tls
+                    .get_or_init(|| {
+                        TLS_INITS.fetch_add(1, Ordering::Relaxed);
+                        h2::custom_tls(roots_der)
+                    })
+                    .as_ref()
+                    .map(|c| Arc::clone(&c.h1))
+                    .map_err(|err| ureq::Error::Rustls(err.clone()))?,
+            },
+        };
+        let timeout_budget = if details.timeout.after.is_not_happening() {
+            TIMEOUT
+        } else {
+            (*details.timeout.after).min(TIMEOUT)
+        };
+        if timeout_budget.is_zero() {
+            return Err(ureq::Error::Timeout(details.timeout.reason));
         }
-        initialized.as_ref().map_err(|error| error.clone())?;
-        self.inner.connect(details, transport)
+        let deadline = std::time::Instant::now() + timeout_budget;
+        let dialed = if !details.addrs.is_empty() {
+            h2::dial_tls_addrs(host, &details.addrs, cfg, &self.congestion, deadline)?
+        } else {
+            h2::dial_tls(host, port, cfg, &self.congestion, deadline)?
+        };
+        match dialed {
+            h2::DialedTls::Http11(stream) => Ok(Some(PreconnectedTlsTransport::new(stream))),
+            h2::DialedTls::H2(tcp, tls) => Ok(Some(PreconnectedTlsTransport::new(
+                StreamOwned::new(tls, tcp),
+            ))),
+        }
     }
 }
 
@@ -1390,6 +1714,52 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn http_version_config_scoping_and_parity() -> Result<(), Error> {
+        use crate::store::config_stack::{load_entries, pair};
+        let uri = http_uri(b"https://example.org/org/repo")?;
+        let settings = load_entries(
+            vec![
+                pair(b"http.version=HTTP/1.1")?,
+                pair(b"http.https://example.org/org/.version=HTTP/2")?,
+                pair(b"http.https://example.org/other/.version=HTTP/1.1")?,
+                pair(b"http.https://example.org:8443/org/repo.version=HTTP/1.1")?,
+            ],
+            None,
+            false,
+        )?;
+        let entries: Vec<_> = settings.iter().map(|s| &s.entry).collect();
+        assert_eq!(
+            resolve_http_version(&uri, entries.iter().copied()),
+            HttpVersion::Http2
+        );
+        let other = http_uri(b"https://example.org/other/repo")?;
+        assert_eq!(
+            resolve_http_version(&other, entries.iter().copied()),
+            HttpVersion::Http11
+        );
+        // Case-sensitive matching (matches black-box git 2.56.1): unknown values fall back to Auto.
+        for raw in [
+            b"http/2".as_slice(),
+            b"HTTP/2.0",
+            b"HTTP/1.0",
+            b"bogus",
+            b"",
+        ] {
+            let s = load_entries(
+                vec![pair(&[b"http.version=".as_slice(), raw].concat())?],
+                None,
+                false,
+            )?;
+            assert_eq!(
+                resolve_http_version(&uri, s.iter().map(|x| &x.entry)),
+                HttpVersion::Auto,
+                "raw={raw:?}"
+            );
+        }
+        Ok(())
+    }
+
     fn platform_work() -> (usize, usize) {
         (
             PLATFORM_CONFIG_BUILDS.load(Ordering::Relaxed),
@@ -1439,7 +1809,7 @@ mod tests {
             (&https_uri, Scheme::Https, &custom, 1),
         ] {
             let mut client = Http::new(uri.clone(), options, mode, HttpCongestionControl::Auto)?;
-            let HttpAgent::Specific(agent) = &client.agent else {
+            let HttpAgent::Specific { agent, .. } = &client.agent else {
                 panic!("plaintext and custom-root HTTPS require specific roots");
             };
             let RootCerts::Specific(roots) = agent.config().tls_config().root_certs() else {
@@ -1578,12 +1948,9 @@ mod tests {
         for _ in 0..10 {
             opt_out_request()?;
         }
-        let expected_work = if SUPPORTS_PER_SOCKET_CONGESTION {
-            (2, 2)
-        } else {
-            (1, 1)
-        };
-        assert_eq!(platform_work(), expected_work);
+        // Both Auto and OsDefault share the single lazy platform TLS verifier
+        // process-wide even when their connection pools stay isolated on Linux.
+        assert_eq!(platform_work(), (1, 1));
 
         drop(done);
         assert_eq!(

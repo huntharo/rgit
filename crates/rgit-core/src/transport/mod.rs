@@ -4,11 +4,13 @@
 mod boundary_policy_matrix_audit;
 mod bundle_uri;
 mod client;
+mod h2;
 pub use client::{
     HttpCongestionControl, HttpTransportWork, HttpTransportWorkCounters, apply_tcp_congestion,
     current_tcp_congestion, http_transport_work_counters, measure_http_transport_work,
     reset_http_transport_work_counters, tls_initializations,
 };
+pub use h2::{http1_alpn_fallbacks, http2_connections_opened, http2_streams_opened};
 mod credential;
 mod daemon;
 mod fetch_pack;

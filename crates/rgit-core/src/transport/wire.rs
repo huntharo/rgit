@@ -622,7 +622,7 @@ fn upload<T>(
             match prepare(ad)? {
                 Upload::Complete(result) => Ok(result),
                 Upload::Request(ad, request) => {
-                    let response = http.request(Service::Upload, Some(&request))?;
+                    let response = http.request(Service::Upload, Some(request))?;
                     let mut response = BufReader::with_capacity(READ_AHEAD, response);
                     let result = receive(ad, &mut reader, &mut response)?;
                     http_end(&mut response)?;
@@ -1336,7 +1336,7 @@ pub(super) fn push<T>(
             if updates.is_empty() {
                 return Ok((report, data));
             }
-            let mut response = http.request(Service::Receive, Some(&request))?;
+            let mut response = http.request(Service::Receive, Some(request))?;
             let report = receive_status(&mut reader, &mut response, &updates)?;
             http_end(&mut response)?;
             Ok((report, data))

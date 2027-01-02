@@ -3117,6 +3117,18 @@ store. The first default HTTPS request configures the shared agent, and the
 first TLS connection initializes its verifier. On Linux a running process
 keeps the roots it first loaded.
 
+Smart HTTPS and `bundle-uri` downloads advertise ALPN `h2` and `http/1.1`
+by default and multiplex concurrent requests and parallel bundle range
+fetches over a single HTTP/2 TLS connection per origin (PWR-1364). When a
+server negotiates `http/1.1` or omits ALPN, rgit reuses the already
+established TLS stream for HTTP/1.1 without a second handshake. Setting
+`http.version` or URL-scoped `http.<url>.version` to `HTTP/1.1` restricts
+negotiation to HTTP/1.1; `HTTP/2` selects HTTP/2 preference with HTTP/1.1
+fallback on plaintext HTTP or HTTP/1.1-only servers. Unknown `http.version`
+values fall back to the default, matching C Git. Sensitive headers
+(`Authorization`, `Cookie`, and `http.extraHeader`) use HPACK Never-Indexed
+encoding (RFC 7541 §6.2.3). Automatic HTTP redirects remain disabled.
+
 Network clients request Git v2. When a server or intermediary drops
 `GIT_PROTOCOL`, ls-remote, clone and fetch also accept v0/v1 advertisements.
 Legacy fetch offers up to 32 prior tracking or seed tips in one round and
