@@ -407,13 +407,14 @@ fn core_blame_missing_path_scales_independently_of_history_depth() -> Result {
         }
         fast_import(root, stream.as_bytes())?;
         git(root, &["checkout", "-f", "-q", "main"])?;
+        git(root, &["repack", "-adq"])?;
         git(
             root,
             &["commit-graph", "write", "--reachable", "--changed-paths"],
         )?;
         // Corrupt the commit-graph file (mode 0444 from C Git): missing-path
         // lookup must fail fast from index/HEAD tree without opening or
-        // verifying the commit-graph.
+        // verifying the commit-graph or walking packed ancestor commits.
         let graph = root.join(".git/objects/info/commit-graph");
         fs::remove_file(&graph)?;
         fs::write(&graph, b"BROKEN")?;
@@ -445,15 +446,64 @@ fn core_blame_missing_path_scales_independently_of_history_depth() -> Result {
                 "depth={depth} rev={rev:?} copies={:?}: {err:?}",
                 opts.copies
             );
-            assert!(
-                work.odb_commit_reads <= 1 && work.odb_tree_reads <= 2 && work.odb_blob_reads == 0,
-                "depth={depth} rev={rev:?} copies={:?} should do O(path depth) work, got {work:?}",
+            // Nonzero baseline + constant O(path depth) bound across depth=16,32,64.
+            assert_eq!(
+                work.inspection_commit_reads, 1,
+                "depth={depth} rev={rev:?} copies={:?} should read HEAD commit once, got {work:?}",
                 opts.copies
+            );
+            assert!(
+                work.inspection_tree_reads >= 1
+                    && work.inspection_tree_reads <= 2
+                    && work.inspection_blob_reads == 0
+                    && work.odb_commit_reads == 0
+                    && work.odb_tree_reads == 0
+                    && work.odb_blob_reads == 0,
+                "depth={depth} rev={rev:?} copies={:?} should do O(path depth) tree reads, got {work:?}",
+                opts.copies
+            );
+        }
+
+        // Trailing-slash range (forward and --reverse) must reject immediately
+        // after resolving range endpoints without walking all `depth` commits.
+        git(root, &["branch", "base", &format!("HEAD~{}", depth - 1)])?;
+        let repo = Repository::discover_history(root)?;
+        for (reverse, want_rev) in [(false, "HEAD"), (true, "base")] {
+            reset_hotpath_counters();
+            let err = repo
+                .blame_with_options(
+                    Some(BStr::new(b"base..HEAD")),
+                    b"third_party/",
+                    &BlameOptions {
+                        reverse,
+                        ..BlameOptions::default()
+                    },
+                )
+                .err()
+                .ok_or("expected missing-path error for trailing-slash range")?;
+            let work = hotpath_counters();
+            assert!(
+                matches!(
+                    &err,
+                    Error::MissingPath { path, revision }
+                        if path == b"third_party/" && revision == want_rev.as_bytes()
+                ),
+                "depth={depth} reverse={reverse}: {err:?}"
+            );
+            // Constant O(1) endpoint resolution across depth=16,32,64 (never walks history).
+            assert!(
+                work.odb_commit_reads + work.inspection_commit_reads <= 2
+                    && work.odb_tree_reads == 0
+                    && work.inspection_tree_reads == 0
+                    && work.odb_blob_reads == 0
+                    && work.inspection_blob_reads == 0,
+                "depth={depth} reverse={reverse} trailing-slash range should not build history walk, got {work:?}"
             );
         }
     }
 
-    // Scale tracked index size N = 100, 200, 400 and path nesting depth D = 2, 4, 8.
+    // Scale tracked index size N = 100, 200, 400 and verify O(log N) binary
+    // search probes (not linear scan) plus O(1) ODB reads when top dir absent.
     for count in [100usize, 200, 400] {
         let dir = tempfile::tempdir()?;
         let root = dir.path();
@@ -482,9 +532,18 @@ fn core_blame_missing_path_scales_independently_of_history_depth() -> Result {
             .ok_or("expected missing-path error")?;
         let work = hotpath_counters();
         assert!(matches!(err, Error::MissingPath { .. }));
+        let max_probes = (count.ilog2() as usize) + 3;
         assert!(
-            work.odb_commit_reads <= 1 && work.odb_tree_reads <= 1 && work.odb_blob_reads == 0,
-            "index_size={count}: expected O(1) ODB reads when top dir absent, got {work:?}"
+            work.index_lookup_probes > 0 && work.index_lookup_probes <= max_probes,
+            "index_size={count}: expected O(log N) index probes (1..={max_probes}), got {work:?}"
+        );
+        assert_eq!(
+            work.inspection_commit_reads, 1,
+            "index_size={count}: expected single HEAD commit read, got {work:?}"
+        );
+        assert!(
+            work.inspection_tree_reads == 1 && work.inspection_blob_reads == 0,
+            "index_size={count}: expected single root tree read, got {work:?}"
         );
     }
 
@@ -517,7 +576,8 @@ fn core_blame_missing_path_scales_independently_of_history_depth() -> Result {
             top_work.blame_tree_scans, 1,
             "depth={depth} missing top dir should scan only root tree, got {top_work:?}"
         );
-        assert_eq!(top_work.odb_blob_reads, 0);
+        assert_eq!(top_work.inspection_tree_reads, 1);
+        assert_eq!(top_work.inspection_blob_reads, 0);
 
         reset_hotpath_counters();
         assert!(matches!(
@@ -530,7 +590,8 @@ fn core_blame_missing_path_scales_independently_of_history_depth() -> Result {
             depth + 1,
             "depth={depth} missing leaf should scan exactly depth+1 trees, got {leaf_work:?}"
         );
-        assert_eq!(leaf_work.odb_blob_reads, 0);
+        assert_eq!(leaf_work.inspection_tree_reads, depth + 1);
+        assert_eq!(leaf_work.inspection_blob_reads, 0);
     }
     Ok(())
 }

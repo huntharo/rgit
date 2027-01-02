@@ -1689,6 +1689,7 @@ struct Tip {
 /// Worktree index lookup prepared before opening a commit-graph so missing
 /// paths fail fast without reading history indexes.
 struct PreparedWorktree {
+    head_oid: rgit_kernel::oid::Oid,
     index: crate::store::index::IndexView,
     entry: crate::IndexEntry,
 }
@@ -1951,6 +1952,33 @@ impl Repository {
         Ok(ids)
     }
 
+    fn resolve_head_oid(&self) -> Result<rgit_kernel::oid::Oid, Error> {
+        match self.inner.head_id()? {
+            Some(oid) => Ok(oid),
+            None => {
+                self.commit_id(BStr::new(b"HEAD"))?;
+                Err(Error::Other("no such ref: HEAD".into()))
+            }
+        }
+    }
+
+    fn append_merge_heads(&self, parents: &mut Vec<ObjectId>) -> Result<(), Error> {
+        if let Some(heads) =
+            crate::store::read_optional(&self.git_dir_anchor()?, b"MERGE_HEAD", 64 * 1024)?
+        {
+            for line in heads.split(|&b| b == b'\n').filter(|line| !line.is_empty()) {
+                let id = ObjectId::from_hex(line)?;
+                if id.kind() != self.object_hash() || parents.len() >= 128 {
+                    return Err(store_corrupt("Invalid blame merge parents"));
+                }
+                if !parents.contains(&id) {
+                    parents.push(id);
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn blame_with_work(
         &self,
         revision: Option<&BStr>,
@@ -2005,12 +2033,15 @@ impl Repository {
                 None
             };
         let mut prepared = if use_graph && let Some(name) = single_rev {
-            let id = if name == b"HEAD" {
-                objects.head_commit(self)?
+            let (id, revision) = if name == b"HEAD" {
+                let head_oid = self.resolve_head_oid()?;
+                let (id, data) = objects.peel_commit(head_oid.into(), hash)?;
+                (id, parse_commit_revision(id, data, &shallow)?)
             } else {
-                self.commit_id(BStr::new(name))?
+                let id = self.commit_id(BStr::new(name))?;
+                let revision = read_commit(&mut objects, id, &shallow)?;
+                (id, revision)
             };
-            let revision = read_commit(&mut objects, id, &shallow)?;
             let mut components = TreeEntryCache::default();
             let entry =
                 find_tree_entry_cached(&mut objects, &mut components, revision.tree, path, hash)?;
@@ -2067,9 +2098,7 @@ impl Repository {
             && revision.is_none()
             && self.work_dir().is_some()
         {
-            if self.inner.head_id()?.is_none() {
-                self.commit_id(BStr::new(b"HEAD"))?;
-            }
+            let head_oid = self.resolve_head_oid()?;
             let index = self.read_index_view(&self.git_dir_anchor()?)?;
             let entry = match find_index_entry(&index, path) {
                 Some(entry) => {
@@ -2081,8 +2110,8 @@ impl Repository {
                     entry
                 }
                 None => {
-                    let head_commit = objects.head_commit(self)?;
-                    let head_rev = read_commit(&mut objects, head_commit, &shallow)?;
+                    let (head_commit, head_data) = objects.peel_commit(head_oid.into(), hash)?;
+                    let head_rev = parse_commit_revision(head_commit, head_data, &shallow)?;
                     let mut components = TreeEntryCache::default();
                     let entry = find_tree_entry_cached(
                         &mut objects,
@@ -2106,7 +2135,11 @@ impl Repository {
                     entry
                 }
             };
-            Some(PreparedWorktree { index, entry })
+            Some(PreparedWorktree {
+                head_oid,
+                index,
+                entry,
+            })
         } else {
             None
         };
@@ -2167,9 +2200,18 @@ impl Repository {
         let name: &[u8] = revision.map_or(b"HEAD".as_slice(), AsRef::as_ref);
         let mut children = HashMap::<ObjectId, Vec<ObjectId>>::new();
         let mut indexed_children = None;
+        let (mut prepared_revision, mut tree_components, new_link, prepared_tip) = match prepared {
+            Some(tip) => (
+                Some(tip.revision),
+                tip.components,
+                tip.new_link,
+                Some((tip.id, tip.use_worktree)),
+            ),
+            None => (None, TreeEntryCache::default(), false, None),
+        };
         let (tip, excluded, use_worktree, rev_label): (ObjectId, HashSet<ObjectId>, bool, &[u8]) =
-            if let Some(tip) = &prepared {
-                (tip.id, HashSet::new(), tip.use_worktree, name)
+            if let Some((tip_id, use_wt)) = prepared_tip {
+                (tip_id, HashSet::new(), use_wt, name)
             } else if options.reverse {
                 if revision.is_none() || options.contents.is_some() {
                     return Err(Error::UnsupportedCapability(
@@ -2186,6 +2228,12 @@ impl Repository {
                     end
                 };
                 let endpoints = self.commit_ids(&[BStr::new(start_name), BStr::new(end_ref)])?;
+                if trailing_slash {
+                    return Err(Error::MissingPath {
+                        path: path.to_vec(),
+                        revision: start_name.to_vec(),
+                    });
+                }
                 let (start, end) = (endpoints[0], endpoints[1]);
                 if let Some(rows) = commit_graph
                     && !self.has_history_overrides(common, limits)?
@@ -2246,6 +2294,18 @@ impl Repository {
                 };
                 let endpoints = self.commit_ids(&[BStr::new(left), BStr::new(right)])?;
                 let (start, tip) = (endpoints[0], endpoints[1]);
+                if trailing_slash {
+                    let rev = if start == tip {
+                        self.commit_id(BStr::new(b"HEAD"))?;
+                        b"HEAD".as_slice()
+                    } else {
+                        right
+                    };
+                    return Err(Error::MissingPath {
+                        path: path.to_vec(),
+                        revision: rev.to_vec(),
+                    });
+                }
                 // Stop on every edge entering A's ancestry, including a side
                 // branch that forked from an ancestor of A.
                 let excluded = crate::rev_list::QueryWalk::new(self, limits)?.reachable([start])?;
@@ -2262,20 +2322,28 @@ impl Repository {
                     (tip, excluded, false, right)
                 }
             } else {
-                let tip = if revision.is_none() {
-                    if let Some(head) = self.inner.head_id()? {
-                        let head_id = ObjectId::from(head);
-                        // Only peel through commit_id if HEAD is not directly a commit.
-                        if commit_graph.is_some_and(|g| g.position(head).is_some()) {
-                            head_id
-                        } else {
-                            self.commit_id(BStr::new(b"HEAD"))?
-                        }
+                let tip = if let Some(ready) = &prepared_worktree {
+                    if commit_graph.is_some_and(|g| g.position(ready.head_oid).is_some()) {
+                        ObjectId::from(ready.head_oid)
                     } else {
-                        self.commit_id(BStr::new(b"HEAD"))?
+                        let (id, data) = objects.peel_commit(ready.head_oid.into(), hash)?;
+                        prepared_revision = Some(parse_commit_revision(id, data, shallow)?);
+                        id
+                    }
+                } else if revision.is_none() {
+                    let head_oid = self.resolve_head_oid()?;
+                    if commit_graph.is_some_and(|g| g.position(head_oid).is_some()) {
+                        ObjectId::from(head_oid)
+                    } else {
+                        let (id, data) = objects.peel_commit(head_oid.into(), hash)?;
+                        prepared_revision = Some(parse_commit_revision(id, data, shallow)?);
+                        id
                     }
                 } else if name == b"HEAD" {
-                    objects.head_commit(self)?
+                    let head_oid = self.resolve_head_oid()?;
+                    let (id, data) = objects.peel_commit(head_oid.into(), hash)?;
+                    prepared_revision = Some(parse_commit_revision(id, data, shallow)?);
+                    id
                 } else {
                     self.commit_id(BStr::new(name))?
                 };
@@ -2311,10 +2379,6 @@ impl Repository {
         let mut blob_prefetcher: Option<BlobPrefetcher> = None;
         #[cfg(unix)]
         let mut tree_pool: Option<TreeBatchPool> = None;
-        let (mut prepared_revision, mut tree_components, new_link) = match prepared {
-            Some(tip) => (Some(tip.revision), tip.components, tip.new_link),
-            None => (None, TreeEntryCache::default(), false),
-        };
         #[cfg(unix)]
         let mut batch_ready = 32usize;
         #[cfg(unix)]
@@ -2333,6 +2397,9 @@ impl Repository {
                 let index = self.read_index_view(&self.git_dir_anchor()?)?;
                 let entry = find_index_entry(&index, path);
                 in_index = entry.as_ref().is_some_and(|row| row.mode != 0o160000);
+                if use_worktree && entry.as_ref().is_some_and(|row| row.stage != 0) {
+                    self.append_merge_heads(&mut parents)?;
+                }
                 if entry.is_some_and(|row| row.mode == 0o120000) {
                     FileKind::Symlink
                 } else {
@@ -2385,19 +2452,8 @@ impl Repository {
             };
             // A conflict stage supplies mode and path for the anchored
             // worktree read. Only actual commits can supply blame origins.
-            if entry.stage != 0
-                && let Some(heads) =
-                    crate::store::read_optional(&self.git_dir_anchor()?, b"MERGE_HEAD", 64 * 1024)?
-            {
-                for line in heads.split(|&b| b == b'\n').filter(|line| !line.is_empty()) {
-                    let id = ObjectId::from_hex(line)?;
-                    if id.kind() != self.object_hash() || parents.len() >= 128 {
-                        return Err(store_corrupt("Invalid blame merge parents"));
-                    }
-                    if !parents.contains(&id) {
-                        parents.push(id);
-                    }
-                }
+            if entry.stage != 0 {
+                self.append_merge_heads(&mut parents)?;
             }
             let anchor = self.worktree_anchor()?;
             let disk_meta = anchor
@@ -3766,18 +3822,11 @@ fn load_commit_data(
     Ok(data)
 }
 
-fn read_commit(
-    objects: &mut InspectionObjects,
+fn parse_commit_revision(
     id: ObjectId,
+    data: Vec<u8>,
     shallow: &HashSet<ObjectId>,
 ) -> Result<Revision, Error> {
-    let (actual, data) = objects.read(id)?;
-    if actual != ObjectKind::Commit {
-        return Err(Error::UnexpectedKind {
-            expected: ObjectKind::Commit,
-            actual,
-        });
-    }
     let commit = Commit::parse(&data, id.kind())?;
     let parents = if shallow.contains(&id) {
         Vec::new()
@@ -3791,6 +3840,21 @@ fn read_commit(
         graph_pos: None,
         data: Some(data),
     })
+}
+
+fn read_commit(
+    objects: &mut InspectionObjects,
+    id: ObjectId,
+    shallow: &HashSet<ObjectId>,
+) -> Result<Revision, Error> {
+    let (actual, data) = objects.read(id)?;
+    if actual != ObjectKind::Commit {
+        return Err(Error::UnexpectedKind {
+            expected: ObjectKind::Commit,
+            actual,
+        });
+    }
+    parse_commit_revision(id, data, shallow)
 }
 
 fn file_kind(mode: TreeMode) -> Option<FileKind> {

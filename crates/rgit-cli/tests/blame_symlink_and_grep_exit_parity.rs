@@ -1436,11 +1436,12 @@ fn blame_missing_and_edge_path_seeded_mbt_matches_c_git() -> Result {
     Ok(())
 }
 
-/// Failpoint DST boundary test (`--features failpoints`): proves worktree
-/// blame propagates index-read and leaf-open faults for tracked and
-/// `rm --cached` files, while missing/untracked paths never reach worktree
-/// leaf-open and committed HEAD blame never reads the index.
-#[cfg(all(feature = "failpoints", debug_assertions))]
+/// Failpoint DST boundary test: `rgit-cli`'s dev-dependency enables
+/// `rgit-core/failpoints` in normal debug CI builds. Proves worktree blame
+/// propagates index-read and leaf-open faults for tracked and `rm --cached`
+/// files, while missing/untracked paths never reach worktree leaf-open and
+/// committed HEAD blame never reads the index.
+#[cfg(debug_assertions)]
 #[test]
 fn blame_failpoints_enforce_index_and_leaf_open_boundaries() -> Result {
     let dir = init("sha1")?;
@@ -1509,5 +1510,124 @@ fn blame_failpoints_enforce_index_and_leaf_open_boundaries() -> Result {
             "missing/untracked {path} must not reach leaf-open failpoint, got: {err}"
         );
     }
+    Ok(())
+}
+
+/// Modify/delete conflict: when HEAD deleted a file and stage 3 holds the
+/// other side's version under MERGE_HEAD, `blame --contents - -- file` must
+/// attribute surviving lines to the merge parent just like ordinary worktree
+/// blame and C Git.
+#[test]
+fn blame_contents_retains_merge_parents_on_modify_delete_conflict() -> Result {
+    let dir = init("sha1")?;
+    let root = dir.path();
+    fs::write(root.join("conflict.txt"), b"base line 1\nbase line 2\n")?;
+    git(root, &["add", "conflict.txt"])?;
+    git(root, &["commit", "-qm", "base"])?;
+
+    git(root, &["checkout", "-qb", "side"])?;
+    fs::write(root.join("conflict.txt"), b"base line 1\nside line 2\n")?;
+    git(root, &["commit", "-qam", "side modify"])?;
+
+    git(root, &["checkout", "-q", "main"])?;
+    git(root, &["rm", "-q", "conflict.txt"])?;
+    git(root, &["commit", "-qm", "main delete"])?;
+
+    let merge = git_command(root).args(["merge", "side"]).output()?;
+    assert!(!merge.status.success(), "expected modify/delete conflict");
+
+    let bytes = b"base line 1\nside line 2\n";
+    agree_uncommitted(
+        root,
+        &["blame", "--porcelain", "--", "conflict.txt"],
+        None,
+        "modify/delete conflict worktree blame",
+    )?;
+    agree_uncommitted(
+        root,
+        &[
+            "blame",
+            "--porcelain",
+            "--contents",
+            "-",
+            "--",
+            "conflict.txt",
+        ],
+        Some(bytes),
+        "modify/delete conflict --contents blame",
+    )?;
+    let wt_out = rgit(root, &["blame", "--porcelain", "--", "conflict.txt"])?;
+    let mut contents_child = Command::new(env!("CARGO_BIN_EXE_rgit"))
+        .arg("-C")
+        .arg(root)
+        .args([
+            "blame",
+            "--porcelain",
+            "--contents",
+            "-",
+            "--",
+            "conflict.txt",
+        ])
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", root.join("no-global-config"))
+        .env_remove("GIT_CONFIG_COUNT")
+        .env_remove("GIT_CONFIG_PARAMETERS")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    if let Some(mut pipe) = contents_child.stdin.take() {
+        pipe.write_all(bytes)?;
+    }
+    let contents_out = contents_child.wait_with_output()?;
+    assert!(wt_out.status.success() && contents_out.status.success());
+    assert_eq!(contents_out.stdout, wt_out.stdout);
+    Ok(())
+}
+
+/// Non-UTF-8 native path bytes must be preserved verbatim on stderr for
+/// missing-path diagnostics, matching black-box C Git byte-for-byte.
+#[cfg(unix)]
+#[test]
+fn blame_missing_path_preserves_non_utf8_bytes_on_stderr() -> Result {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let dir = init("sha1")?;
+    let root = dir.path();
+    fs::write(root.join("ok.txt"), b"ok\n")?;
+    git(root, &["add", "ok.txt"])?;
+    git(root, &["commit", "-qm", "c1"])?;
+
+    let raw_missing = OsStr::from_bytes(b"third_party/bad\xffpath.c");
+    let expected = git_command(root)
+        .arg("blame")
+        .arg("--")
+        .arg(raw_missing)
+        .output()?;
+    let actual = Command::new(env!("CARGO_BIN_EXE_rgit"))
+        .arg("-C")
+        .arg(root)
+        .arg("blame")
+        .arg("--")
+        .arg(raw_missing)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", root.join("no-global-config"))
+        .env_remove("GIT_CONFIG_COUNT")
+        .env_remove("GIT_CONFIG_PARAMETERS")
+        .output()?;
+
+    assert_eq!(actual.status.code(), Some(128));
+    assert_eq!(actual.status.code(), expected.status.code());
+    assert!(actual.stdout.is_empty());
+    assert_eq!(
+        actual.stderr, expected.stderr,
+        "non-UTF-8 missing-path stderr bytes diverged from C Git"
+    );
+    assert!(
+        actual.stderr.windows(1).any(|w| w == [0xff]),
+        "expected raw 0xff byte preserved in stderr: {:?}",
+        actual.stderr
+    );
     Ok(())
 }

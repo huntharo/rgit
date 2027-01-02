@@ -983,6 +983,27 @@ impl InspectionObjects {
         Ok(())
     }
 
+    pub(crate) fn peel_commit(
+        &mut self,
+        mut id: ObjectId,
+        kind: HashKind,
+    ) -> Result<(ObjectId, Vec<u8>), Error> {
+        for _ in 0..64 {
+            let (actual, data) = self.read(id)?;
+            match actual {
+                ObjectKind::Commit => return Ok((id, data)),
+                ObjectKind::Tag => id = object_link(&data, b"object ", kind)?,
+                actual => {
+                    return Err(Error::UnexpectedKind {
+                        expected: ObjectKind::Commit,
+                        actual,
+                    });
+                }
+            }
+        }
+        Err(Error::PeelLimit)
+    }
+
     pub(crate) fn peel_tree(
         &mut self,
         mut id: ObjectId,
@@ -1238,6 +1259,7 @@ impl InspectionObjects {
         if check_loose {
             crate::store::odb::bump_loose_probe();
             if let Some(loose) = crate::write::read_inspection_loose(&self.objects, &id)? {
+                crate::store::bump_inspection_object_read(loose.0.kernel());
                 return Ok(loose);
             }
             self.loose_blooms
@@ -1246,7 +1268,10 @@ impl InspectionObjects {
         }
         crate::write::failpoint("inspect.before-pack-read")?;
         match self.packed.read_packed(id.oid()) {
-            Ok(object) => Ok((object.kind.into(), object.data)),
+            Ok(object) => {
+                crate::store::bump_inspection_object_read(object.kind);
+                Ok((object.kind.into(), object.data))
+            }
             // The listing or shard Bloom may predate a concurrent loose write:
             // look again before reporting the packed failure.
             Err(error) if !check_loose => {
@@ -1261,6 +1286,7 @@ impl InspectionObjects {
                         if let Some(blooms) = &mut self.loose_blooms {
                             blooms.record_present(id.oid());
                         }
+                        crate::store::bump_inspection_object_read(loose.0.kernel());
                         Ok(loose)
                     }
                     None => Err(error.into()),
