@@ -85,15 +85,19 @@ Each cell shows **rgit/Git** followed by **rgit / Git** times. Linux runs separa
 | vscode | 0.518× (43.688 / 84.411 s) | 0.482× (48.983 / 101.527 s) | 0.600× (55.644 / 92.723 s) | 1.051× (23.747 / 22.605 ms) | 0.031× (2.989 / 95.830 s) |
 | rust | 0.500× (29.450 / 58.911 s) | 0.537× (64.453 / 120.013 s) | 0.509× (47.552 / 93.358 s) | 0.877× (7.980 / 9.097 ms) | 0.033× (3.282 / 99.899 s) |
 
-### Pack Compression & `gc` Disk Savings
+## Pack Compression & `gc` Disk Savings
 
-`rgit`'s hierarchical packfile v2 delta planner ([ADR-0012](decisions/0012-packfile-v2-hierarchical-delta.md))
-emits 100% standard Git packfiles (`PACK` v2, `.idx` v2, `.rev` v1, RFC 1950/1951 DEFLATE,
+Separate from the Wave 23 `d6e87b99` 8-vCPU ledger above, the measurements below record
+`rgit`'s hierarchical packfile v2 delta planner ([ADR-0012](decisions/0012-packfile-v2-hierarchical-delta.md)).
+It emits 100% standard Git packfiles (`PACK` v2, `.idx` v2, `.rev` v1, RFC 1950/1951 DEFLATE,
 `OBJ_OFS_DELTA` with `max_depth <= 40`) while keeping `HEAD` trees at depth `0`, `HEAD` blobs
-at depth `<= 1`, and recent `HEAD~32` blobs at depth `<= 2`. Every `rgit` output pack below
-passed stock C Git `git verify-pack -s` and `git fsck --strict --full --no-dangling`.
+at depth `<= 1`, and up to `16,384` selected regular-file blobs changed along first-parent
+`HEAD..HEAD~32` (`MAX_RECENT_BLOBS`) at depth `<= 2`. Every `rgit` output pack below passed
+stock C Git `git verify-pack -s`, `git fsck --strict --full --no-dangling`, and packed
+object-count parity checks (note that pack integrity checks verify object validity and count
+rather than full working-tree or ref-state parity).
 
-#### Cross-repository disk-savings summary (`repack -a -d -f` / default auto-bloat promotion)
+### Cross-repository disk-savings summary (`repack -a -d -f` / default auto-bloat promotion)
 
 | Repository | Objects | Original `.pack` | C Git `-a -d -f` (`.pack` / Wall / RSS) | **`rgit -a -d -f` (`.pack` / Wall / RSS)** | `rgit` vs. Clone | `rgit` vs. C Git `-a -d -f` |
 | --- | ---: | ---: | ---: | ---: | ---: | --- |
@@ -102,7 +106,7 @@ passed stock C Git `git verify-pack -s` and `git fsck --strict --full --no-dangl
 | **`openssl`** (ADR-0012) | 596,627 | 381.2 MiB | 182.9 MiB / `25.5s` / `1.33 GiB` | **141.9 MiB / `13.1s` / `1.26 GiB`** | **-62.76%** | **-22.40%**, **1.95× faster**, lower RSS |
 | **`winget-pkgs`** (`--single-branch`, ADR-0012) | 4,410,971 | 1,033.6 MiB | 840.0 MiB / `2m 14s` / `3.35 GiB` | **737.1 MiB / `2m 03s` / `4.40 GiB`** | **-28.68%** | **-12.25%** (`-102.9 MiB`), **1.08× faster** |
 
-#### Head-to-head `openclaw/openclaw` benchmark (`95a88f9c21c1`)
+### Head-to-head `openclaw/openclaw` benchmark (`95a88f9c21c1`)
 
 Measured on a clean Boat Linux VM (4 vCPU AMD EPYC, 8 GiB RAM, Ubuntu 24.04.4 LTS, kernel `7.0.0-44-generic`)
 comparing Git `2.56.1` (`ppa:git-core/ppa`, sha256 `08ca4d2ee4d8`) against release `rgit` built with
@@ -123,26 +127,40 @@ pack files hardlinked so disk headroom stayed constant.
 
 **Caveat on `rgit gc --no-detach` for `openclaw/openclaw`:** While `rgit repack -a -d` (default
 auto-bloat promotion) and `rgit repack -a -d -f` both completed cleanly at `2.14–2.19 GiB` peak RSS,
-`rgit gc --no-detach` failed on `openclaw/openclaw` (`dcddab069039`, `3,368,196` objects) at `11m 25.7s` /
-`5.38 GiB` peak RSS with `fatal: reachable object graph exceeds the read limit` (hitting
-`maintenance/mod.rs:walk_closure`'s `MAX_EDGES`/`MAX_WALK_EDGES` bound across 216K commits × 72K-entry
-trees; on a 4 GiB `small` VM, `rgit gc` hit a `try_reserve_exact` allocator OOM at `2.78 GiB` RSS).
-Raising/streaming `walk_closure` for `gc` on 3M+ object / 70K+ tree-entry repos is tracked as follow-up work.
+`rgit gc --no-detach` failed on a separate `openclaw/openclaw` snapshot (`dcddab069039`, `3,368,196`
+packed objects) at `11m 25.7s` / `5.38 GiB` peak RSS with
+`fatal: reachable object graph exceeds the read limit` — hitting `Storage::walk_closure`'s
+distinct-object outgoing-link / pending-link guard (`MAX_EDGES` / `MAX_WALK_EDGES` in
+`crates/rgit-core/src/maintenance/mod.rs`). On a 4 GiB `small` VM, `rgit gc` hit a
+`try_reserve_exact` allocator OOM at `2.78 GiB` RSS before reaching that guard. Raising or
+streaming `walk_closure` for `gc` on 3M+ object repositories is tracked as follow-up work.
 
 **Reproduction commands:**
 
 ```sh
 git clone https://github.com/openclaw/openclaw.git openclaw-orig
-# On identical fresh copies of openclaw-orig:
-/usr/bin/time -v git gc
-/usr/bin/time -v git repack -a -d -f
-/usr/bin/time -v rgit repack -a -d        # default auto-bloat promotion (no -f)
-/usr/bin/time -v rgit repack -a -d -f
-git verify-pack -s .git/objects/pack/*.idx
-git fsck --strict --full --no-dangling
+
+run_case() {
+  label="$1"; shift
+  rm -rf "run-$label"
+  mkdir -p "run-$label/.git/objects/pack"
+  tar -C openclaw-orig --exclude='./.git/objects/pack/*' -cf - . | tar -C "run-$label" -xf -
+  ln openclaw-orig/.git/objects/pack/* "run-$label/.git/objects/pack/"
+  (
+    cd "run-$label" &&
+    /usr/bin/time -v "$@" &&
+    git verify-pack -s .git/objects/pack/*.idx &&
+    git fsck --strict --full --no-dangling
+  )
+}
+
+run_case git_gc git gc
+run_case git_repack_adf git repack -a -d -f
+run_case rgit_repack_ad rgit repack -a -d       # default auto-bloat promotion (no -f)
+run_case rgit_repack_adf rgit repack -a -d -f
 ```
 
-#### Limited-history-depth (`--depth`) shallow clones on `openclaw/openclaw`
+### Limited-history-depth (`--depth`) shallow clones on `openclaw/openclaw`
 
 Paired medians (1 primer + 3 trials per depth, 4 vCPU / 8 GiB Boat VM) on frozen
 `openclaw/openclaw` (`dcddab069039c0a2d8b4f2d2cbf21892cb452903`). All six controlled localhost
@@ -165,10 +183,12 @@ parity checks.
 Over Smart HTTP v2, `rgit` beat Git at all three shallow depths while using **2.9×–3.3× less RAM**
 (on live GitHub HTTPS, ~35 s of server-side pack generation dominated wall time for both tools while
 `rgit` still used **~2.0× less RAM**; note live GitHub `HEAD` advanced during the `--depth=50` and
-`--depth=200` runs). On local `file://` shallow clones, `rgit` currently trails (`2.3×–2.5×`) because
-its in-process local shallow sender re-encodes a larger pack (`265–285 MiB` vs. `209–210 MiB`) instead
-of reusing compressed source pack records; tracked as follow-up work alongside CoW pack cloning for
-matching local full clones.
+`--depth=200` runs). On local `file://` shallow clones, `rgit` produced larger packs (`265–285 MiB`
+vs. Git's `209–210 MiB`) and trailed by `2.3×–2.5×` in wall time while still using `1.35×–1.49×` less
+peak RSS; profiling the local shallow pack-selection and encoding path is tracked as follow-up work
+alongside CoW pack cloning for matching local full clones.
+
+## Post-Wave-23 daily commands and scorecards (`d6e87b99`)
 
 ### Daily commands across six repositories
 
