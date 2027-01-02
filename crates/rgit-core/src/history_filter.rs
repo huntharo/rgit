@@ -132,6 +132,10 @@ impl Filter {
         self.since.is_some_and(|since| time < since)
     }
 
+    pub(crate) fn has_date_filter(&self) -> bool {
+        self.since_as_filter.is_some() || self.until.is_some()
+    }
+
     pub(crate) fn within_date_filter(&self, time: i64) -> bool {
         self.since_as_filter.is_none_or(|since| time >= since)
             && self.until.is_none_or(|until| time <= until)
@@ -2223,8 +2227,7 @@ impl Repository {
             }
             return Ok(Vec::new());
         }
-        let mut objects = InspectionObjects::new(self, &common)?;
-        objects.expect_long_walk();
+        let replaced = !crate::replace::for_reads(&self.inner)?.is_empty();
         // First parents of several tips need the full order (see `ordered`).
         if !walk.boundary
             && !walk.uses_graph_selection()
@@ -2240,7 +2243,7 @@ impl Repository {
                 && !options.follow)
             && options.line_trace.is_none()
             && stored_edges
-            && !objects.has_replacements()
+            && !replaced
             && let Some(entries) = self.history_walk_graph_fast(
                 &common,
                 revisions,
@@ -2255,9 +2258,15 @@ impl Repository {
         {
             return Ok(entries);
         }
+        let make_objects = || InspectionObjects::new(self, &common);
+        let mut objects = if replaced {
+            make_objects()?
+        } else {
+            crate::replace::without_objects(make_objects)?
+        };
+        objects.expect_long_walk();
         // Reuse the already-opened object reader for the lazy walk so pack
         // catalogs and delta-base caches are never duplicated.
-        let replaced = objects.has_replacements();
         let (tips, exclude) = self.log_starts(revisions, walk, &mut objects)?;
         let selection = self.log_graph_selection(revisions, walk, options.filters.since)?;
         if options.line_trace.is_some()
@@ -2278,7 +2287,7 @@ impl Repository {
         for (index, (tip, _)) in tips.iter().enumerate() {
             sources.entry(*tip).or_insert(index);
         }
-        let abbreviate = || self.abbreviations(options.abbreviation);
+        let abbreviate = || self.abbreviations_for(options.abbreviation, walk.max_count);
         let mut abbreviations = if replaced {
             abbreviate()?
         } else {
@@ -3225,7 +3234,7 @@ impl Repository {
         let limit = walk.max_count.unwrap_or(usize::MAX);
         let waits = order != crate::rev_list::Order::Default;
         let limited = !options.paths.is_empty() && !options.follow;
-        let mut changes = TreeChanges::new(self)?;
+        let mut changes = crate::replace::without_objects(|| TreeChanges::new(self))?;
         let mut graph = LogGraph::new(rows);
         let (tips, excludes) = match self.graph_starts(rows, revisions, walk)? {
             Some(starts) => starts,
@@ -3289,7 +3298,9 @@ impl Repository {
             return Ok(None);
         };
 
-        let mut abbreviations = self.abbreviations(options.abbreviation)?;
+        let mut abbreviations = crate::replace::without_objects(|| {
+            self.abbreviations_for(options.abbreviation, walk.max_count)
+        })?;
         let mut decorations = self.history_decorations(options.decorate)?;
         let simple_follow = options.follow
             && use_bloom
@@ -3340,28 +3351,41 @@ impl Repository {
             false
         };
         let mut replayed = preselected;
+        let batch_commits = !options.filters.requires_commit()
+            && options.diff == HistoryDiff::None
+            && !options.follow
+            && pickaxe.is_none()
+            && !options.graph
+            && !rewrite
+            && !hold
+            && !preselected;
+        let mut batched_rows: Vec<(u32, walker::WalkParents)> = Vec::new();
+        let mut batched_sources: Vec<usize> = Vec::new();
+        let has_date_filter = filter.has_date_filter();
 
-        while entries.len() < limit {
+        while entries.len() + batched_rows.len() < limit {
             let next = if replayed || held.len() == limit {
                 None
             } else {
-                walker.next()?
+                walker.next_with_parents()?
             };
-            let pos = if let Some(pos) = next {
-                pos
+            let (pos, raw_parents) = if let Some(pair) = next {
+                pair
             } else {
                 replayed = true;
                 match held.pop() {
-                    Some(pos) => pos,
+                    Some(pos) => {
+                        let ps = walker::WalkParents::from_parents(walker.graph.parents(pos));
+                        (pos, ps)
+                    }
                     None => break,
                 }
             };
             // No child counting or display-parent rewrite can revisit a
             // decision here. A negative first-parent comparison needs
             // neither a heap-allocated parent list nor a decision entry.
-            let raw_parents = walker.graph.parents(pos);
             if simple_follow
-                && let [parent] = *raw_parents
+                && let [parent] = *raw_parents.as_slice()
                 && let Some(track) = &mut follow
                 && track.path(pos).as_ref() == options.paths[0]
                 && (presence.unchanged(pos) || walker.graph.unchanged(pos))
@@ -3382,13 +3406,13 @@ impl Repository {
                 continue;
             }
             let bloom_hit = limited && use_bloom && !waits && !rewrite && !replayed;
-            let raw_parents = raw_parents.to_vec();
-            let (show, following) = walker.decide_with_bloom(pos, bloom_hit)?;
+            let (show, following) =
+                walker.decide_with_bloom_and_parents(pos, raw_parents.as_slice(), bloom_hit)?;
             let mut data = None;
             let mut selected = replayed
                 || show
                     && walk.selects_parent_count(raw_parents.len())
-                    && filter.within_date_filter(walker.graph.time(pos));
+                    && (!has_date_filter || filter.within_date_filter(walker.graph.time(pos)));
             if selected && !replayed {
                 if options.filters.requires_commit() {
                     let Some(bytes) = walker.commit(pos)? else {
@@ -3404,10 +3428,29 @@ impl Repository {
                     selected = false;
                 }
             }
+            if selected && batch_commits {
+                let source = walker.source(pos);
+                batched_rows.push((pos, raw_parents));
+                batched_sources.push(source);
+                if batched_rows.len() < limit {
+                    if order == crate::rev_list::Order::Date
+                        && walk.max_count.is_some()
+                        && tips.len() == 1
+                        && excludes.is_empty()
+                        && options.paths.is_empty()
+                    {
+                        walker.queue_dates(&following);
+                    } else {
+                        walker.advance(pos, &following)?;
+                    }
+                }
+                continue;
+            }
             if selected {
+                let raw_parents_slice = raw_parents.as_slice();
                 let untouched = if let Some(track) = &follow
                     && use_bloom
-                    && !raw_parents.is_empty()
+                    && !raw_parents_slice.is_empty()
                 {
                     let path = track.path(pos);
                     if path.as_ref() == options.paths[0] {
@@ -3418,7 +3461,7 @@ impl Repository {
                 } else {
                     false
                 };
-                let merge = raw_parents.len() > 1;
+                let merge = raw_parents_slice.len() > 1;
                 if let Some(track) = &mut follow
                     && (untouched && !merge
                         || merge
@@ -3430,7 +3473,7 @@ impl Repository {
                             && !presence.may_rename(
                                 &mut walker,
                                 pos,
-                                &raw_parents[usize::from(untouched)..],
+                                &raw_parents_slice[usize::from(untouched)..],
                                 &options.paths[0],
                                 if walk.max_count.is_some() {
                                     256
@@ -3439,27 +3482,35 @@ impl Repository {
                                 },
                             )?)
                 {
-                    track.carry(pos, &raw_parents);
+                    track.carry(pos, raw_parents_slice);
                     if !replayed {
                         walker.advance(pos, &following)?;
                     }
                     continue;
                 }
-                let tree = walker.graph.tree(pos)?;
-                let first_parent_tree = raw_parents
-                    .first()
-                    .map(|&parent| walker.graph.tree(parent))
-                    .transpose()?;
+                let need_trees =
+                    follow.is_some() || options.diff != HistoryDiff::None || pickaxe.is_some();
+                let (tree, first_parent_tree) = if need_trees {
+                    let tree = walker.tree_cached(pos)?;
+                    let first_parent_tree = raw_parents_slice
+                        .first()
+                        .map(|&parent| walker.tree_cached(parent))
+                        .transpose()?;
+                    (Some(tree), first_parent_tree)
+                } else {
+                    (None, None)
+                };
                 let step = match &mut follow {
                     Some(follow) => {
+                        let tree = tree.unwrap_or_else(|| ObjectId::null(self.object_hash()));
                         let lines = if walk.first_parent {
-                            raw_parents.len().min(1)
+                            raw_parents_slice.len().min(1)
                         } else {
-                            raw_parents.len()
+                            raw_parents_slice.len()
                         };
-                        let parents = raw_parents[..lines]
+                        let parents = raw_parents_slice[..lines]
                             .iter()
-                            .map(|&parent| Ok((parent, walker.graph.tree(parent)?)))
+                            .map(|&parent| Ok((parent, walker.tree_cached(parent)?)))
                             .collect::<Result<Vec<_>, Error>>()?;
                         Some(follow.step(
                             &mut walker.changes,
@@ -3476,6 +3527,7 @@ impl Repository {
                     && (!merge || walk.first_parent)
                     && (options.diff != HistoryDiff::None || pickaxe.is_some() || options.follow)
                 {
+                    let tree = tree.unwrap_or_else(|| ObjectId::null(self.object_hash()));
                     if let Some(step) = &step {
                         changes.between_step(first_parent_tree, tree, step)?
                     } else {
@@ -3519,14 +3571,17 @@ impl Repository {
                 }
                 let matched = match pickaxe.as_mut() {
                     _ if preselected => true,
-                    Some(pickaxe) => pickaxe.select(
-                        changes,
-                        &mut pair,
-                        raw_parents.iter().map(|&p| walker.graph.tree(p)),
-                        tree,
-                        specs,
-                        options,
-                    )?,
+                    Some(pickaxe) => {
+                        let tree = tree.unwrap_or_else(|| ObjectId::null(self.object_hash()));
+                        pickaxe.select(
+                            changes,
+                            &mut pair,
+                            raw_parents_slice.iter().map(|&p| walker.graph.tree(p)),
+                            tree,
+                            specs,
+                            options,
+                        )?
+                    }
                     None => !options.follow || !pair.is_empty(),
                 };
                 if matched {
@@ -3567,7 +3622,7 @@ impl Repository {
                     let display = if rewrite {
                         walker.rewritten_parents(&following)?
                     } else {
-                        raw_parents
+                        raw_parents.to_vec()
                     };
                     let mut graph_parents = None;
                     if options.graph {
@@ -3575,7 +3630,8 @@ impl Repository {
                         for &parent in if rewrite { &display } else { &following } {
                             if walker.leaves_range(parent)?
                                 || !walk.selects_parent_count(walker.graph.parents(parent).len())
-                                || !filter.within_date_filter(walker.graph.time(parent))
+                                || (has_date_filter
+                                    && !filter.within_date_filter(walker.graph.time(parent)))
                             {
                                 continue;
                             }
@@ -3625,6 +3681,42 @@ impl Repository {
                 } else {
                     walker.advance(pos, &following)?;
                 }
+            }
+        }
+        if !batched_rows.is_empty() {
+            let Some(payloads) = walker.batch_commits(&batched_rows)? else {
+                return Ok(None);
+            };
+            entries.reserve(payloads.len());
+            for (((pos, raw_parents), source), data) in batched_rows
+                .into_iter()
+                .zip(batched_sources)
+                .zip(payloads)
+            {
+                commit_bytes = commit_bytes.saturating_add(data.len());
+                if commit_bytes > 512 * 1024 * 1024 {
+                    return Err(store_corrupt("History query limit exceeded"));
+                }
+                let id = walker.graph.id(pos);
+                entries.push(HistoryEntry {
+                    id,
+                    shallow: false,
+                    abbreviation: abbreviations.abbreviate(id)?,
+                    source: tips[source].1.clone(),
+                    data,
+                    display_parents: raw_parents
+                        .as_slice()
+                        .iter()
+                        .map(|&p| walker.graph.id(p))
+                        .collect(),
+                    graph_parents: None,
+                    skipped_graph_rows: Vec::new(),
+                    decorations: decorations.remove(&id).unwrap_or_default(),
+                    files: Vec::new(),
+                    name_status: false,
+                    diff: CommitDiff::default(),
+                    mark: None,
+                });
             }
         }
         // Every listed commit was read and compared with its row. The tips

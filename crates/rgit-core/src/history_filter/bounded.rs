@@ -203,7 +203,7 @@ impl crate::Repository {
                             &mut changes,
                             &mut options.filters.compile()?,
                             &mut None,
-                            &mut self.abbreviations(options.abbreviation)?,
+                            &mut self.abbreviations_for(options.abbreviation, walk.max_count)?,
                             mailmap,
                             limits,
                         )
@@ -303,7 +303,7 @@ impl crate::Repository {
                 .ancestry_path
                 .then(|| walker.descendants(&starts, &bottoms))
                 .transpose()?;
-            let mut abbreviations = self.abbreviations(options.abbreviation)?;
+            let mut abbreviations = self.abbreviations_for(options.abbreviation, walk.max_count)?;
             let mut trace = if let Some(spec) = line {
                 if walker.graph.saturated(starts[0]) {
                     return Ok(None);

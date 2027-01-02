@@ -1584,6 +1584,17 @@ impl Repository {
     }
 
     pub fn abbreviations(&self, length: Option<usize>) -> Result<Abbreviations, Error> {
+        self.abbreviations_for(length, None)
+    }
+
+    /// Create an abbreviation view tuned for an expected number of lookups.
+    /// Small bounded pages avoid eagerly promoting an entire pack `.idx`
+    /// table into RAM on a separate read session.
+    pub(crate) fn abbreviations_for(
+        &self,
+        length: Option<usize>,
+        expected: Option<usize>,
+    ) -> Result<Abbreviations, Error> {
         let configured = self.config_cow("core.abbrev");
         let length = length.or_else(|| {
             configured
@@ -1608,13 +1619,18 @@ impl Repository {
                 (n, AbbrevSession::Deferred(Box::new(self.inner.clone())))
             } else {
                 let mut reader = crate::store::odb::ReadSession::new(self.inner.object_database()?);
-                reader.expect_long_walk();
+                let long_walk = expected.is_none_or(|count| count > 256);
+                if long_walk {
+                    reader.expect_long_walk();
+                }
                 let n = match length {
                     Some(n) => n,
                     None => reader.auto_abbrev()?,
                 };
                 #[cfg(unix)]
-                reader.prepare_parallel_reads(4096);
+                if long_walk {
+                    reader.prepare_parallel_reads(4096);
+                }
                 (n, AbbrevSession::Open(Box::new(reader)))
             };
         Ok(Abbreviations {
