@@ -1024,6 +1024,7 @@ impl FileStamp {
 struct PackDirStamp {
     pack_dir: Option<FileStamp>,
     midx: Option<FileStamp>,
+    has_midx_dir: bool,
     midx_chain: Option<FileStamp>,
 }
 
@@ -1037,12 +1038,20 @@ fn observe_pack_dir_stamp(objects: &Anchor) -> Result<PackDirStamp, Error> {
     let midx = objects
         .lstat(b"pack/multi-pack-index")?
         .map(FileStamp::from_meta);
-    let midx_chain = objects
-        .lstat(b"pack/multi-pack-index.d/multi-pack-index-chain")?
-        .map(FileStamp::from_meta);
+    let has_midx_dir = objects
+        .lstat(b"pack/multi-pack-index.d")?
+        .is_some_and(|meta| meta.kind == Kind::Dir);
+    let midx_chain = if has_midx_dir {
+        objects
+            .lstat(b"pack/multi-pack-index.d/multi-pack-index-chain")?
+            .map(FileStamp::from_meta)
+    } else {
+        None
+    };
     Ok(PackDirStamp {
         pack_dir: Some(FileStamp::from_meta(pack_meta)),
         midx,
+        has_midx_dir,
         midx_chain,
     })
 }
@@ -2232,72 +2241,144 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
         self.with_points(|_, catalog| Ok(catalog.is_some()))
     }
 
+    fn invalidate_catalog(&mut self) {
+        self.catalog = None;
+        self.pack_dir_stamp = None;
+        self.racy_pack_dir_checked = false;
+    }
+
     /// Check whether `objects/pack` or its MIDX publication files changed since
     /// the cached catalog was discovered (for example from a concurrent repack,
     /// fetch, or MIDX replacement/chain growth). Uses O(1) metadata stamps so
     /// repeated misses against an unchanged store never enumerate `objects/pack`
-    /// in O(N × P), with a one-shot per-stamp directory check guarding same-tick
-    /// coarse-mtime pack additions.
+    /// in O(N × P), and skips MIDX probes when `objects/pack` is unchanged and
+    /// held no MIDX / `multi-pack-index.d` at discovery (with a one-shot
+    /// per-stamp directory check guarding same-tick coarse-mtime additions).
     fn refresh_catalog_if_changed(&mut self) -> Result<bool, Error> {
         if self.pinned || self.catalog.is_none() {
             return Ok(false);
         }
-        let current = observe_pack_dir_stamp(&self.db.borrow().objects)?;
-        if let Some(prev) = self.pack_dir_stamp {
-            if current.midx != prev.midx || current.midx_chain != prev.midx_chain {
-                self.catalog = None;
-                self.pack_dir_stamp = None;
-                self.racy_pack_dir_checked = false;
-                return Ok(true);
+        let pack_dir = {
+            let db = self.db.borrow();
+            db.objects
+                .lstat(b"pack")?
+                .filter(|meta| meta.kind == Kind::Dir)
+                .map(FileStamp::from_meta)
+        };
+        if let Some(prev) = self.pack_dir_stamp
+            && pack_dir == prev.pack_dir
+            && self.racy_pack_dir_checked
+        {
+            if prev.midx.is_some() {
+                let midx = self
+                    .db
+                    .borrow()
+                    .objects
+                    .lstat(b"pack/multi-pack-index")?
+                    .map(FileStamp::from_meta);
+                if midx != prev.midx {
+                    self.invalidate_catalog();
+                    return Ok(true);
+                }
             }
-            if current.pack_dir == prev.pack_dir && self.racy_pack_dir_checked {
-                return Ok(false);
+            if prev.has_midx_dir || prev.midx_chain.is_some() {
+                let midx_chain = self
+                    .db
+                    .borrow()
+                    .objects
+                    .lstat(b"pack/multi-pack-index.d/multi-pack-index-chain")?
+                    .map(FileStamp::from_meta);
+                if midx_chain != prev.midx_chain {
+                    self.invalidate_catalog();
+                    return Ok(true);
+                }
             }
+            return Ok(false);
         }
-        let Some(_) = current.pack_dir else {
-            self.pack_dir_stamp = Some(current);
+        let Some(pack_stamp) = pack_dir else {
+            self.pack_dir_stamp = Some(PackDirStamp::default());
             self.racy_pack_dir_checked = true;
             return Ok(false);
         };
-        let changed = {
+        let (changed, next_stamp) = {
             let db = self.db.borrow();
-            let pack_dir = db.objects.sub(b"pack")?;
-            let entries = pack_dir.read_dir_types(b"")?;
+            let pack_anchor = match db.objects.sub(b"pack") {
+                Ok(dir) => dir,
+                Err(crate::Error::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => {
+                    self.pack_dir_stamp = Some(PackDirStamp::default());
+                    self.racy_pack_dir_checked = true;
+                    return Ok(false);
+                }
+                Err(err) => return Err(err.into()),
+            };
+            let entries = pack_anchor.read_dir_types(b"")?;
+            let has_midx_entry = entries
+                .iter()
+                .any(|(name, _)| name.as_slice() == b"multi-pack-index");
+            let has_midx_dir = entries
+                .iter()
+                .any(|(name, _)| name.as_slice() == b"multi-pack-index.d")
+                && pack_anchor
+                    .lstat(b"multi-pack-index.d")?
+                    .is_some_and(|meta| meta.kind == Kind::Dir);
+            let midx = if has_midx_entry {
+                pack_anchor
+                    .lstat(b"multi-pack-index")?
+                    .map(FileStamp::from_meta)
+            } else {
+                None
+            };
+            let midx_chain = if has_midx_dir {
+                pack_anchor
+                    .lstat(b"multi-pack-index.d/multi-pack-index-chain")?
+                    .map(FileStamp::from_meta)
+            } else {
+                None
+            };
+            let next_stamp = PackDirStamp {
+                pack_dir: Some(pack_stamp),
+                midx,
+                has_midx_dir,
+                midx_chain,
+            };
+            let midx_changed = self
+                .pack_dir_stamp
+                .is_some_and(|prev| prev.midx != midx || prev.midx_chain != midx_chain);
             let hash = db.kind;
-            match &self.catalog {
-                None => false,
-                Some(None) => entries.iter().any(|(name, _)| {
-                    valid_idx(name, hash)
-                        || name.as_slice() == b"multi-pack-index"
-                        || name.as_slice() == b"multi-pack-index.d"
-                }),
-                Some(Some(cat)) => {
-                    let known_set: Option<HashSet<&[u8]>> = (cat.slots.len() > 16)
-                        .then(|| cat.slots.iter().map(|s| s.idx_name.as_slice()).collect());
-                    let mut any_new_idx = false;
-                    for (name, _) in &entries {
-                        if valid_idx(name, hash) {
-                            let known = match &known_set {
-                                Some(set) => set.contains(name.as_slice()),
-                                None => cat.slots.iter().any(|slot| slot.idx_name == *name),
-                            };
-                            if !known {
-                                any_new_idx = true;
-                                break;
+            let catalog_changed = midx_changed
+                || match &self.catalog {
+                    None => false,
+                    Some(None) => entries.iter().any(|(name, _)| {
+                        valid_idx(name, hash)
+                            || name.as_slice() == b"multi-pack-index"
+                            || name.as_slice() == b"multi-pack-index.d"
+                    }),
+                    Some(Some(cat)) => {
+                        let known_set: Option<HashSet<&[u8]>> = (cat.slots.len() > 16)
+                            .then(|| cat.slots.iter().map(|s| s.idx_name.as_slice()).collect());
+                        let mut any_new_idx = false;
+                        for (name, _) in &entries {
+                            if valid_idx(name, hash) {
+                                let known = match &known_set {
+                                    Some(set) => set.contains(name.as_slice()),
+                                    None => cat.slots.iter().any(|slot| slot.idx_name == *name),
+                                };
+                                if !known {
+                                    any_new_idx = true;
+                                    break;
+                                }
                             }
                         }
+                        any_new_idx
                     }
-                    any_new_idx
-                }
-            }
+                };
+            (catalog_changed, next_stamp)
         };
         if changed {
-            self.catalog = None;
-            self.pack_dir_stamp = None;
-            self.racy_pack_dir_checked = false;
+            self.invalidate_catalog();
             return Ok(true);
         }
-        self.pack_dir_stamp = Some(current);
+        self.pack_dir_stamp = Some(next_stamp);
         self.racy_pack_dir_checked = true;
         Ok(false)
     }
@@ -12944,6 +13025,10 @@ mod tests {
                 assert!(
                     io.dir_opens <= 1,
                     "n={n}: expected <= 1 pack dir enumeration across {n} misses, got {io:?}"
+                );
+                assert!(
+                    io.lstats <= 2 * n + 20,
+                    "n={n}: expected <= 1 loose + 1 pack-dir lstat per miss on non-MIDX store, got {io:?}"
                 );
                 dir_opens.push(io.dir_opens);
             }
