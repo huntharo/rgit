@@ -535,6 +535,28 @@ fn interrupted_apply_and_am_recover_from_each_publication_phase() -> Result {
     Ok(())
 }
 
+fn parse_apfs_result_codes(evidence: &str) -> Result<Vec<&str>> {
+    evidence
+        .lines()
+        .filter(|line| line.starts_with("RESULT"))
+        .map(|line| {
+            match line
+                .strip_prefix("RESULT ")
+                .and_then(|rest| rest.split_once(' '))
+            {
+                Some((code, stderr_hex))
+                    if !code.is_empty()
+                        && stderr_hex.len().is_multiple_of(2)
+                        && stderr_hex.bytes().all(|byte| byte.is_ascii_hexdigit()) =>
+                {
+                    Ok(code)
+                }
+                _ => Err(format!("malformed RESULT line `{line}` in:\n{evidence}").into()),
+            }
+        })
+        .collect()
+}
+
 #[cfg(target_os = "macos")]
 #[test]
 fn native_apfs_apply_and_am_refuse_stale_mapped_preimages() -> Result {
@@ -581,11 +603,7 @@ fn native_apfs_apply_and_am_refuse_stale_mapped_preimages() -> Result {
             }
             assert!(evidence.contains("STATUS PASS APFS"), "{evidence}");
             // A dirty preimage is a patch failure for apply --index and fatal for am.
-            let codes = evidence
-                .lines()
-                .filter_map(|line| line.strip_prefix("RESULT "))
-                .map(|result| result.split_once(' ').unwrap().0)
-                .collect::<Vec<_>>();
+            let codes = parse_apfs_result_codes(&evidence)?;
             assert_eq!(codes, ["1", "128"], "{evidence}");
             assert_eq!(
                 fs::read(root.join("mapped"))?,
@@ -604,6 +622,36 @@ fn native_apfs_apply_and_am_refuse_stale_mapped_preimages() -> Result {
 #[test]
 fn native_apfs_apply_and_am_refuse_stale_mapped_preimages() {
     eprintln!("SKIP apply and am live/final-unmap requires native APFS");
+}
+
+#[test]
+fn apfs_result_parser_extracts_codes_and_rejects_malformed_lines() -> Result {
+    let valid = "\
+STATUS PASS APFS live; closed mapper FD; independent bytes verified
+STAT mtime_ns 1 1 ctime_ns 1 1
+RESULT 1 657272
+RESULT 128 
+";
+    assert_eq!(parse_apfs_result_codes(valid)?, ["1", "128"]);
+
+    for malformed in [
+        "RESULT 1\nRESULT 128 \n",
+        "RESULT 1 657272\nRESULT 128\n",
+        "RESULT 1 657272\nRESULT 128 \nRESULT truncated\n",
+        "RESULT 1 657272\nRESULT 128 \nRESULT\n",
+        "RESULT 1 657272\nRESULT 128 \nRESULT\t1 657272\n",
+        "RESULT 1 zz\nRESULT 128 \n",
+        "RESULT 1 657272\nRESULT 128 f\n",
+        "RESULT 1 657272 extra\nRESULT 128 \n",
+        "RESULT \n",
+        "RESULT  657272\n",
+    ] {
+        assert!(
+            parse_apfs_result_codes(malformed).is_err(),
+            "expected malformed RESULT rejection for {malformed:?}"
+        );
+    }
+    Ok(())
 }
 
 // upstream=t4151
