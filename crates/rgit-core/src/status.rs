@@ -345,6 +345,102 @@ impl Repository {
         checkout: bool,
         preview: Option<crate::store::index::IndexView>,
     ) -> Result<StatusReport, Error> {
+        #[cfg(not(target_os = "macos"))]
+        if !checkout
+            && paths.is_empty()
+            && preview.is_none()
+            && matches!(options.untracked, UntrackedMode::None)
+            && !crate::diff::failpoint_active()
+            && self.config_bool("index.sparse")? != Some(true)
+            && self.config_bool("core.fsmonitor")? != Some(true)
+            && self.config_cow("core.fsmonitor").is_none()
+        {
+            let git = self.git_dir_anchor()?;
+            let hash = self.object_hash();
+            if let Some(report) = cache_tree::with_verified_v2_index_mtime(
+                &git,
+                hash,
+                |v2, modified| -> Result<Option<StatusReport>, Error> {
+                    if v2.has_fsmonitor() || v2.len() < 512 {
+                        return Ok(None);
+                    }
+                    self.inspection_execution_policy()?;
+                    let wt = self.worktree_anchor()?;
+                    let common = self.common_anchor()?;
+                    let policy = StatPolicy::read(self, modified)?;
+                    let (dirty_list, saw_gitlink, parallel_batch) =
+                        v2.parallel_stat_dirty(&wt, &policy);
+                    if parallel_batch {
+                        record_parallel_stat_batch();
+                    }
+                    if !dirty_list.is_empty() || saw_gitlink {
+                        return Ok(None);
+                    }
+                    let (head_name, head_oid) = self.inner.head_reference()?;
+                    let id = head_oid.map(ObjectId::from);
+                    let root_clean = match id {
+                        Some(head_id) => {
+                            let mut objects =
+                                crate::inspection::InspectionObjects::new(self, &common)?;
+                            let root = objects.tree_id(head_id, hash)?;
+                            if v2.root_cache_tree_matches(root) && !objects.is_replaced(root)? {
+                                true
+                            } else {
+                                let cache = v2.cache_tree();
+                                let head = cache_tree::head_view_v2(
+                                    &mut objects,
+                                    root,
+                                    hash,
+                                    v2,
+                                    cache.as_ref(),
+                                    crate::bomb_guard::BombGuardPolicy::for_repo(self)?,
+                                )?;
+                                cache_tree::staged_against_v2(
+                                    &head.entries,
+                                    v2,
+                                    head.outside_shared(v2.len()),
+                                )
+                                .is_empty()
+                            }
+                        }
+                        None => false,
+                    };
+                    if !root_clean {
+                        return Ok(None);
+                    }
+                    crate::diff::verify_clean_status_metadata(self, &wt, &common)?;
+                    let branch = options
+                        .branch
+                        .then(|| self.status_branch(head_name, id, !options.no_ahead_behind))
+                        .transpose()?;
+                    Ok(Some(StatusReport {
+                        branch,
+                        tracked: Vec::new(),
+                        untracked: Vec::new(),
+                        ignored: Vec::new(),
+                    }))
+                },
+            )? {
+                return Ok(report);
+            }
+        }
+        let mut pending = crate::store::index::PendingChecksum::default();
+        let report =
+            self.status_report_unverified(options, depth, paths, checkout, preview, &mut pending);
+        // A damaged index outranks whatever it led to.
+        pending.finish()?;
+        report
+    }
+
+    fn status_report_unverified(
+        &self,
+        options: StatusOptions,
+        depth: usize,
+        paths: &[Vec<u8>],
+        checkout: bool,
+        preview: Option<crate::store::index::IndexView>,
+        pending: &mut crate::store::index::PendingChecksum,
+    ) -> Result<StatusReport, Error> {
         let specs = crate::pathspec::Pathspecs::with_attributes(&self.inner, paths)?;
         let filter = (!specs.is_empty()).then_some(&specs);
         use crate::submodule::{
@@ -469,7 +565,8 @@ impl Repository {
                 id,
                 head,
                 prepared,
-                index_gitlink_pos,
+                mut index_gitlink_pos,
+                deferred_gitlinks,
                 index_attr_pos,
                 mut objects,
             ) = if let Some(view) = preview {
@@ -487,12 +584,45 @@ impl Repository {
                     None => cache_tree::HeadView::empty(),
                 };
                 let (gitlinks, attrs) = scan_index_meta(index);
-                (index, name, id, head, None, gitlinks, attrs, objects)
+                (index, name, id, head, None, gitlinks, false, attrs, objects)
             } else if let Some((view, name, id, objects)) = sparse {
                 let head = cache_tree::HeadView::shared_index(view.len());
                 let index = slot.get_or_init(|| view);
                 let (gitlinks, attrs) = scan_index_meta(index);
-                (index, name, id, head, None, gitlinks, attrs, objects)
+                (index, name, id, head, None, gitlinks, false, attrs, objects)
+            } else if matches!(options.untracked, UntrackedMode::None) && !checkout {
+                // Defer full index checksum verification so `-uno` starts
+                // parallel anchored statting immediately while the checksum
+                // finishes in the background (matching `diff --stat`).
+                let (view, head_tree) =
+                    self.read_index_view_deferred(&git, pending, resolve_head)?;
+                let index = slot.get_or_init(|| view);
+                let (head_name, id, mut objects, root) = head_tree?;
+                let head = match root {
+                    Some(root) => {
+                        let cache_tree = cache_tree::CacheTree::for_index(index, hash)?;
+                        cache_tree::head_view(
+                            &mut objects,
+                            root,
+                            hash,
+                            index,
+                            Some(&cache_tree),
+                            crate::bomb_guard::BombGuardPolicy::for_repo(self)?,
+                        )?
+                    }
+                    None => cache_tree::HeadView::empty(),
+                };
+                (
+                    index,
+                    head_name,
+                    id,
+                    head,
+                    None,
+                    Vec::new(),
+                    true,
+                    Vec::new(),
+                    objects,
+                )
             } else {
                 let (index, head_tree, analysis) =
                     self.read_index_view_into(&git, &slot, resolve_head, |index| {
@@ -517,45 +647,9 @@ impl Repository {
                     None => cache_tree::HeadView::empty(),
                 };
                 (
-                    index, head_name, id, head, prepared, gitlinks, attrs, objects,
+                    index, head_name, id, head, prepared, gitlinks, false, attrs, objects,
                 )
             };
-            let mut probe = None;
-            let mut ignore_modes = BTreeMap::new();
-            // Gitlinks inside directories the cache-tree shares with HEAD are
-            // also index rows, so HEAD's remaining rows and the index cover all.
-            let gitlinks = head
-                .entries
-                .iter()
-                .filter(|entry| entry.mode == GITLINK && entry.stage == 0)
-                .map(|entry| entry.path.as_slice())
-                .chain(index_gitlink_pos.iter().map(|&pos| index.path(pos)));
-            for path in gitlinks {
-                if !ignore_modes.contains_key(path) {
-                    let probe = match &mut probe {
-                        Some(probe) => probe,
-                        None if checkout => probe.insert(GitlinkProbe::for_checkout(self, depth)?),
-                        None => probe.insert(GitlinkProbe::new(self, depth)?),
-                    };
-                    let mode = probe.ignore_for(
-                        path,
-                        options.ignore_submodules,
-                        IgnoreSubmodules::None,
-                    )?;
-                    ignore_modes.insert(path.to_vec(), mode);
-                }
-            }
-            // Configured ignore modes control worktree dirt. Only an explicit
-            // --ignore-submodules=all suppresses staged changes in status.
-            let hidden = |path: &[u8]| {
-                (checkout || options.ignore_submodules == Some(IgnoreSubmodules::All))
-                    && ignore_modes.get(path) == Some(&IgnoreSubmodules::All)
-            };
-            let mut staged = staged_against(&head, index)
-                .into_iter()
-                .filter(|(path, _)| !hidden(path))
-                .map(diff_entry)
-                .collect::<Vec<_>>();
             let monitor = if checkout {
                 None
             } else {
@@ -794,6 +888,51 @@ impl Repository {
                     }
                 }
             };
+            if deferred_gitlinks {
+                #[cfg(not(target_os = "macos"))]
+                let need_scan = !checks.covers_all_entries() || checks.saw_gitlink();
+                #[cfg(target_os = "macos")]
+                let need_scan = true;
+                if need_scan {
+                    index_gitlink_pos = scan_index_meta(index).0;
+                }
+            }
+            let mut probe = None;
+            let mut ignore_modes = BTreeMap::new();
+            // Gitlinks inside directories the cache-tree shares with HEAD are
+            // also index rows, so HEAD's remaining rows and the index cover all.
+            let gitlinks = head
+                .entries
+                .iter()
+                .filter(|entry| entry.mode == GITLINK && entry.stage == 0)
+                .map(|entry| entry.path.as_slice())
+                .chain(index_gitlink_pos.iter().map(|&pos| index.path(pos)));
+            for path in gitlinks {
+                if !ignore_modes.contains_key(path) {
+                    let probe = match &mut probe {
+                        Some(probe) => probe,
+                        None if checkout => probe.insert(GitlinkProbe::for_checkout(self, depth)?),
+                        None => probe.insert(GitlinkProbe::new(self, depth)?),
+                    };
+                    let mode = probe.ignore_for(
+                        path,
+                        options.ignore_submodules,
+                        IgnoreSubmodules::None,
+                    )?;
+                    ignore_modes.insert(path.to_vec(), mode);
+                }
+            }
+            // Configured ignore modes control worktree dirt. Only an explicit
+            // --ignore-submodules=all suppresses staged changes in status.
+            let hidden = |path: &[u8]| {
+                (checkout || options.ignore_submodules == Some(IgnoreSubmodules::All))
+                    && ignore_modes.get(path) == Some(&IgnoreSubmodules::All)
+            };
+            let mut staged = staged_against(&head, index)
+                .into_iter()
+                .filter(|(path, _)| !hidden(path))
+                .map(diff_entry)
+                .collect::<Vec<_>>();
             let mut dirs = DirCache::new(&wt);
             let mut conflicts = BTreeMap::new();
             let mut working_modes = BTreeMap::new();
@@ -815,20 +954,23 @@ impl Repository {
                     crate::diff::verify_clean_status_metadata(self, &wt, &common)?;
                 }
             } else {
+                #[cfg(not(target_os = "macos"))]
+                let dirty_positions =
+                    (parallel_stat && monitor.is_none() && checks.covers_all_entries())
+                        .then(|| checks.dirty_positions());
+                #[cfg(target_os = "macos")]
+                let dirty_positions: Option<Vec<usize>> = None;
                 let worktree = match &mut worktree {
                     Some(wt_reader) => wt_reader,
-                    None => {
-                        #[cfg(not(target_os = "macos"))]
-                        let dirty_hint = (monitor.is_none() && checks.covers_all_entries())
-                            .then(|| checks.dirty_positions());
-                        #[cfg(target_os = "macos")]
-                        let dirty_hint: Option<Vec<usize>> = None;
-                        worktree.insert(build_worktree(dirty_hint.as_deref())?)
-                    }
+                    None => worktree.insert(build_worktree(dirty_positions.as_deref())?),
                 };
-                for position in 0..index.len() {
+                let only_dirty = dirty_positions.is_some();
+                let iter_len = dirty_positions.as_ref().map_or(index.len(), Vec::len);
+                for idx in 0..iter_len {
+                    let position = dirty_positions.as_ref().map_or(idx, |d| d[idx]);
                     // Most rows of a monitored worktree need no more than this.
-                    if cfg!(not(target_os = "macos"))
+                    if !only_dirty
+                        && cfg!(not(target_os = "macos"))
                         && index.mode(position) != GITLINK
                         && index.plain(position)
                         && trust.monitor_clean(position, index.path(position))
@@ -838,7 +980,7 @@ impl Repository {
                     // Reuse the same ordered, guarded stat window as worktree diff.
                     // A proven plain row needs neither a second decode nor a
                     // content plan. Monitor changes and racy rows still fall through.
-                    if parallel_stat && checks.proven(worktree, position) {
+                    if !only_dirty && parallel_stat && checks.proven(worktree, position) {
                         continue;
                     }
                     let Some(row) = index.get(position) else {

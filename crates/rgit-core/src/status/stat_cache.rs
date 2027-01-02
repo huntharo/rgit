@@ -106,6 +106,60 @@ impl StatPolicy {
         // remount. APFS baseline identity still includes the device.
         cfg!(not(unix)) || stat.ino == id.index as u32
     }
+
+    /// Raw 40-byte big-endian v2 index stat+mode check, bit-identical to
+    /// [`Self::unchanged`] without decoding an `EntryRef` or copying the OID.
+    #[cfg(not(target_os = "macos"))]
+    #[inline]
+    pub(crate) fn candidate_raw(&self, raw: &[u8]) -> bool {
+        debug_assert!(raw.len() >= 40);
+        let mtime_secs = u32::from_be_bytes([raw[8], raw[9], raw[10], raw[11]]);
+        if i64::from(mtime_secs) >= self.index_seconds {
+            return false;
+        }
+        // `Stat::default()` has all 9 stat words (bytes 0..24 and 28..40) zero.
+        raw[..24].iter().any(|&b| b != 0) || raw[28..40].iter().any(|&b| b != 0)
+    }
+
+    /// Raw 40-byte big-endian v2 index stat+mode comparison against `meta`.
+    #[cfg(not(target_os = "macos"))]
+    #[inline]
+    pub(crate) fn unchanged_raw(&self, raw: &[u8], meta: &Meta) -> bool {
+        debug_assert!(raw.len() >= 40);
+        if !self.candidate_raw(raw) {
+            return false;
+        }
+        let mode = u32::from_be_bytes([raw[24], raw[25], raw[26], raw[27]]);
+        let kind_matches = match (mode, meta.kind) {
+            (0o100644 | 0o100755, Kind::File { executable }) => {
+                !self.filemode || executable == (mode == 0o100755)
+            }
+            (0o120000, Kind::Symlink) => self.symlinks,
+            (0o120000, Kind::File { .. }) => !self.symlinks,
+            _ => false,
+        };
+        let size = u32::from_be_bytes([raw[36], raw[37], raw[38], raw[39]]);
+        let mtime_secs = u32::from_be_bytes([raw[8], raw[9], raw[10], raw[11]]);
+        if !kind_matches || size != meta.len as u32 || mtime_secs != meta.mtime.0 as u32 {
+            return false;
+        }
+        if self.minimal {
+            return true;
+        }
+        let mtime_nsecs = u32::from_be_bytes([raw[12], raw[13], raw[14], raw[15]]);
+        if mtime_nsecs != meta.mtime.1 {
+            return false;
+        }
+        if self.trust_ctime {
+            let ctime_secs = u32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]]);
+            let ctime_nsecs = u32::from_be_bytes([raw[4], raw[5], raw[6], raw[7]]);
+            if ctime_secs != meta.ctime.0 as u32 || ctime_nsecs != meta.ctime.1 {
+                return false;
+            }
+        }
+        cfg!(not(unix))
+            || u32::from_be_bytes([raw[20], raw[21], raw[22], raw[23]]) == meta.id.index as u32
+    }
 }
 
 /// Directory handles for a sorted path sequence. Each component is opened
@@ -149,6 +203,11 @@ impl<'a> DirCache<'a> {
         // a directory's direct files with its subdirectories (e.g. `d/a`, `d/sub/b`, `d/z`).
         #[cfg(target_os = "linux")]
         {
+            if let Some((last_path, _)) = self.held.last()
+                && last_path.as_slice() == directory
+            {
+                return Ok(&self.held[self.held.len() - 1].1);
+            }
             if let Some(idx) = self
                 .held
                 .iter()

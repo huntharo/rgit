@@ -713,15 +713,143 @@ impl Repository {
         interactive: bool,
         prefix: &[u8],
     ) -> Result<DiffReport, Error> {
+        if matches!(source, DiffSource::HeadToIndex | DiffSource::TreeToIndex(_)) {
+            let git = self.git_dir_anchor()?;
+            let hash = self.object_hash();
+            let mut pending = crate::store::index::PendingChecksum::default();
+            if let Some(report) =
+                crate::status::cache_tree::with_verified_v2_index(&git, hash, |v2| {
+                    self.diff_report_unverified(
+                        source,
+                        paths,
+                        request,
+                        interactive,
+                        prefix,
+                        &mut pending,
+                        Some((v2, std::time::SystemTime::UNIX_EPOCH)),
+                    )
+                })?
+            {
+                return Ok(report);
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        if matches!(source, DiffSource::IndexToWorktree)
+            && paths.is_empty()
+            && !request.similarity.copies_harder
+            && !failpoint_active()
+            && !sequential_content_forced()
+            && self.config_bool("index.sparse")? != Some(true)
+            && self.config_bool("core.fsmonitor")? != Some(true)
+            && self.config_cow("core.fsmonitor").is_none()
+        {
+            let git = self.git_dir_anchor()?;
+            let hash = self.object_hash();
+            let mut pending = crate::store::index::PendingChecksum::default();
+            if let Some(report) = crate::status::cache_tree::with_verified_v2_index_mtime(
+                &git,
+                hash,
+                |v2, modified| {
+                    if v2.has_fsmonitor() || v2.len() < 512 {
+                        return Ok(None);
+                    }
+                    self.diff_report_v2_worktree(
+                        source,
+                        paths,
+                        request,
+                        interactive,
+                        prefix,
+                        &mut pending,
+                        v2,
+                        modified,
+                    )
+                },
+            )? {
+                return Ok(report);
+            }
+        }
         let mut pending = crate::store::index::PendingChecksum::default();
-        let report =
-            self.diff_report_unverified(source, paths, request, interactive, prefix, &mut pending);
+        let report = self.diff_report_unverified(
+            source,
+            paths,
+            request,
+            interactive,
+            prefix,
+            &mut pending,
+            None,
+        );
         // A damaged index outranks whatever it led to.
         pending.finish()?;
         report
     }
 
+    #[cfg(not(target_os = "macos"))]
+    #[allow(clippy::too_many_arguments)]
+    fn diff_report_v2_worktree(
+        &self,
+        source: DiffSource<'_>,
+        paths: &[Vec<u8>],
+        request: &DiffRequest<'_>,
+        interactive: bool,
+        prefix: &[u8],
+        pending: &mut crate::store::index::PendingChecksum,
+        v2: &crate::status::cache_tree::BorrowedV2Index<'_>,
+        modified: std::time::SystemTime,
+    ) -> Result<Option<DiffReport>, Error> {
+        let anchor = self.worktree_anchor()?;
+        let common = self.common_anchor()?;
+        let policy = crate::status::StatPolicy::read(self, modified)?;
+        let (dirty_list, saw_gitlink, parallel_batch) = v2.parallel_stat_dirty(&anchor, &policy);
+        if parallel_batch {
+            crate::status::record_parallel_stat_batch();
+        }
+        if dirty_list.is_empty()
+            && !saw_gitlink
+            && request.order.start.is_none()
+            && self.config_value("core.attributesfile").is_none()
+            && !request.content.config_settings.is_some_and(|settings| {
+                settings.iter().any(|s| {
+                    s.entry.section.as_ref() == b"core"
+                        && s.entry.name.as_slice() == b"attributesfile"
+                })
+            })
+        {
+            self.inspection_execution_policy()?;
+            crate::conversion::Config::read(&self.inner)?;
+            crate::replace::for_reads(&self.inner)?;
+            self.config_bool("core.sparseCheckout")?;
+            check_metadata_leaf(&anchor, b".gitignore")?;
+            check_metadata_leaf(&anchor, b".gitattributes")?;
+            if let Some(info) = common.lstat(b"info")? {
+                if info.kind != Kind::Dir {
+                    return Err(Error::UnsupportedCapability(
+                        "symlink or special .git/info directory",
+                    ));
+                }
+                check_metadata_leaf(&common, b"info/attributes")?;
+                check_metadata_leaf(&common, b"info/exclude")?;
+            }
+            crate::status::record_clean_diff();
+            return Ok(Some(DiffReport::default()));
+        }
+        if saw_gitlink || dirty_list.len() > 256 {
+            return Ok(None);
+        }
+        self.diff_report_unverified_with_dirty(
+            source,
+            paths,
+            request,
+            interactive,
+            prefix,
+            pending,
+            Some((v2, modified)),
+            Some(dirty_list),
+        )
+        .map(Some)
+    }
+
     /// The report, before the index checksum in `pending` is known to match.
+    #[allow(clippy::too_many_arguments)]
     fn diff_report_unverified(
         &self,
         source: DiffSource<'_>,
@@ -730,6 +858,37 @@ impl Repository {
         interactive: bool,
         prefix: &[u8],
         pending: &mut crate::store::index::PendingChecksum,
+        preloaded_v2: Option<(
+            &crate::status::cache_tree::BorrowedV2Index<'_>,
+            std::time::SystemTime,
+        )>,
+    ) -> Result<DiffReport, Error> {
+        self.diff_report_unverified_with_dirty(
+            source,
+            paths,
+            request,
+            interactive,
+            prefix,
+            pending,
+            preloaded_v2,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn diff_report_unverified_with_dirty(
+        &self,
+        source: DiffSource<'_>,
+        paths: &[Vec<u8>],
+        request: &DiffRequest<'_>,
+        interactive: bool,
+        prefix: &[u8],
+        pending: &mut crate::store::index::PendingChecksum,
+        preloaded_v2: Option<(
+            &crate::status::cache_tree::BorrowedV2Index<'_>,
+            std::time::SystemTime,
+        )>,
+        preloaded_dirty: Option<Vec<usize>>,
     ) -> Result<DiffReport, Error> {
         use crate::submodule::{
             GITLINK, GitlinkChange, IgnoreSubmodules, SubmoduleFormat,
@@ -866,6 +1025,281 @@ impl Repository {
                     before
                 };
                 new = after;
+            }
+        } else if let Some((v2, _modified)) = preloaded_v2 {
+            #[cfg(not(target_os = "macos"))]
+            if let Some(dirty_list) = preloaded_dirty {
+                // Fast IndexToWorktree path over a pre-statted BorrowedV2Index
+                // with <= 256 dirty entries and no gitlinks/fsmonitor/sparse.
+                let anchor = self.worktree_anchor()?;
+                let ignorecase = self.config_bool("core.ignorecase")?.unwrap_or(false);
+                let mut checked_dirs = std::collections::HashSet::<&[u8]>::new();
+                let mut attr_buf = Vec::new();
+                let mut push_attr = |attr_path: &[u8]| {
+                    let mut pos = v2.lower_bound(attr_path);
+                    while pos < v2.len() && v2.path(pos) == attr_path {
+                        if let Some(entry) = v2.entry(pos) {
+                            indexed_attributes.push(entry);
+                        }
+                        pos += 1;
+                    }
+                };
+                push_attr(b".gitattributes");
+                for &pos in &dirty_list {
+                    let path = v2.path(pos);
+                    for (idx, &byte) in path.iter().enumerate() {
+                        if byte == b'/' && checked_dirs.insert(&path[..idx]) {
+                            attr_buf.clear();
+                            attr_buf.extend_from_slice(&path[..idx]);
+                            attr_buf.extend_from_slice(b"/.gitattributes");
+                            push_attr(&attr_buf);
+                        }
+                    }
+                }
+                indexed_attributes
+                    .sort_unstable_by(|a, b| (&a.path, a.stage).cmp(&(&b.path, b.stage)));
+                let mut worktree = WorktreeRead::new_lazy_with_snapshot(
+                    self,
+                    &anchor,
+                    &common,
+                    ignorecase,
+                    MetadataSnapshot::for_worktree_diff(
+                        self,
+                        request.content.config_settings,
+                        ignorecase,
+                    )?,
+                    indexed_attributes.iter().cloned(),
+                    true,
+                )?;
+                worktree.enable_diff_warnings();
+                old = Vec::new();
+                let mut working = Vec::new();
+                let mut unstaged = Vec::new();
+                for pos in dirty_list {
+                    let Some(entry) = v2.entry_ref(pos) else {
+                        continue;
+                    };
+                    if !selected(entry.path) {
+                        continue;
+                    }
+                    let change = worktree.change_row(entry, None)?;
+                    if (payload || inspect_lines) && change.is_some() {
+                        worktree.ensure_diff_metadata(entry.path)?;
+                        let attrs = worktree.attributes(entry.path)?;
+                        if let Some(binary) = binary_attribute(attrs.get(b"diff".as_slice())) {
+                            binary_overrides.insert(entry.path.to_vec(), binary);
+                        }
+                    }
+                    if let Some((code, version)) = change {
+                        old.push(entry.to_index_entry());
+                        touched.insert(entry.path.to_vec());
+                        if let Some(version) = version {
+                            let mut current = entry.to_index_entry();
+                            current.mode = version.mode;
+                            current.id = version.id;
+                            current.intent_to_add = false;
+                            working.push(current);
+                            if payload
+                                || inspect_lines
+                                || renames.is_some()
+                                || request.similarity.rewrites.is_some()
+                                || request.similarity.copies.is_some()
+                                || request.similarity.copies_harder
+                            {
+                                versions.insert(entry.path.to_vec(), version);
+                            }
+                        }
+                        unstaged.push((entry.path.to_vec(), code));
+                    }
+                }
+                legacy = Some(unstaged);
+                conversion_warnings = worktree.warnings.unwrap_or_default();
+                new = working;
+            } else {
+                use crate::status::cache_tree::{HeadView, head_view_v2, staged_against_v2};
+                self.inspection_execution_policy()?;
+                let id = match source {
+                    HeadToIndex => self.inner.head_id()?.map(ObjectId::from),
+                    TreeToIndex(rev) => Some(resolve(rev, None)?),
+                    _ => unreachable!("preloaded_v2 without dirty_list is only for cached diffs"),
+                };
+                let mut head = match id {
+                    Some(id) => {
+                        let mut objects = InspectionObjects::new(self, &common)?;
+                        let root = objects.tree_id(id, hash)?;
+                        let cache = v2.cache_tree();
+                        let result = head_view_v2(
+                            &mut objects,
+                            root,
+                            hash,
+                            v2,
+                            cache.as_ref(),
+                            crate::bomb_guard::BombGuardPolicy::for_repo(self)?,
+                        )?;
+                        tree_objects = Some(objects);
+                        result
+                    }
+                    None => HeadView::empty(),
+                };
+                let staged = staged_against_v2(&head.entries, v2, head.outside_shared(v2.len()));
+                old = std::mem::take(&mut head.entries);
+                if request.similarity.copies_harder && staged.iter().any(|(_, code)| *code == b'A')
+                {
+                    old.extend(
+                        (0..v2.len())
+                            .filter(|&pos| head.is_shared(pos))
+                            .filter_map(|pos| v2.entry(pos)),
+                    );
+                }
+                new = staged
+                    .iter()
+                    .filter(|(path, _)| selected(path))
+                    .filter_map(|(path, _)| v2.stage_zero(path))
+                    .collect();
+                if payload || inspect_lines {
+                    let changed_count = staged.len() + old.len() + new.len();
+                    if changed_count > 0 {
+                        if request.similarity.copies_harder || changed_count >= v2.len() / 4 {
+                            indexed_attributes = (0..v2.len())
+                                .filter(|&pos| {
+                                    let path = v2.path(pos);
+                                    path.len() >= 14
+                                        && path.last() == Some(&b's')
+                                        && path.strip_suffix(b".gitattributes").is_some_and(|dir| {
+                                            dir.is_empty() || dir.ends_with(b"/")
+                                        })
+                                })
+                                .filter_map(|pos| v2.entry(pos))
+                                .collect();
+                        } else {
+                            let mut checked_dirs = std::collections::HashSet::<&[u8]>::new();
+                            let mut attr_buf = Vec::new();
+                            let mut push_attr = |attr_path: &[u8]| {
+                                let mut pos = v2.lower_bound(attr_path);
+                                while pos < v2.len() && v2.path(pos) == attr_path {
+                                    if let Some(entry) = v2.entry(pos) {
+                                        indexed_attributes.push(entry);
+                                    }
+                                    pos += 1;
+                                }
+                            };
+                            push_attr(b".gitattributes");
+                            for path in staged
+                                .iter()
+                                .map(|(p, _)| p.as_slice())
+                                .chain(old.iter().map(|e| e.path.as_slice()))
+                                .chain(new.iter().map(|e| e.path.as_slice()))
+                            {
+                                for (idx, &byte) in path.iter().enumerate() {
+                                    if byte == b'/' && checked_dirs.insert(&path[..idx]) {
+                                        attr_buf.clear();
+                                        attr_buf.extend_from_slice(&path[..idx]);
+                                        attr_buf.extend_from_slice(b"/.gitattributes");
+                                        push_attr(&attr_buf);
+                                    }
+                                }
+                            }
+                            indexed_attributes.sort_unstable_by(|a, b| {
+                                (&a.path, a.stage).cmp(&(&b.path, b.stage))
+                            });
+                        }
+                    }
+                }
+                legacy = Some(staged);
+            }
+            #[cfg(target_os = "macos")]
+            {
+                let _ = preloaded_dirty;
+                use crate::status::cache_tree::{HeadView, head_view_v2, staged_against_v2};
+                self.inspection_execution_policy()?;
+                let id = match source {
+                    HeadToIndex => self.inner.head_id()?.map(ObjectId::from),
+                    TreeToIndex(rev) => Some(resolve(rev, None)?),
+                    _ => unreachable!("preloaded_v2 is only used for cached diffs"),
+                };
+                let mut head = match id {
+                    Some(id) => {
+                        let mut objects = InspectionObjects::new(self, &common)?;
+                        let root = objects.tree_id(id, hash)?;
+                        let cache = v2.cache_tree();
+                        let result = head_view_v2(
+                            &mut objects,
+                            root,
+                            hash,
+                            v2,
+                            cache.as_ref(),
+                            crate::bomb_guard::BombGuardPolicy::for_repo(self)?,
+                        )?;
+                        tree_objects = Some(objects);
+                        result
+                    }
+                    None => HeadView::empty(),
+                };
+                let staged = staged_against_v2(&head.entries, v2, head.outside_shared(v2.len()));
+                old = std::mem::take(&mut head.entries);
+                if request.similarity.copies_harder && staged.iter().any(|(_, code)| *code == b'A')
+                {
+                    old.extend(
+                        (0..v2.len())
+                            .filter(|&pos| head.is_shared(pos))
+                            .filter_map(|pos| v2.entry(pos)),
+                    );
+                }
+                new = staged
+                    .iter()
+                    .filter(|(path, _)| selected(path))
+                    .filter_map(|(path, _)| v2.stage_zero(path))
+                    .collect();
+                if payload || inspect_lines {
+                    let changed_count = staged.len() + old.len() + new.len();
+                    if changed_count > 0 {
+                        if request.similarity.copies_harder || changed_count >= v2.len() / 4 {
+                            indexed_attributes = (0..v2.len())
+                                .filter(|&pos| {
+                                    let path = v2.path(pos);
+                                    path.len() >= 14
+                                        && path.last() == Some(&b's')
+                                        && path.strip_suffix(b".gitattributes").is_some_and(|dir| {
+                                            dir.is_empty() || dir.ends_with(b"/")
+                                        })
+                                })
+                                .filter_map(|pos| v2.entry(pos))
+                                .collect();
+                        } else {
+                            let mut checked_dirs = std::collections::HashSet::<&[u8]>::new();
+                            let mut attr_buf = Vec::new();
+                            let mut push_attr = |attr_path: &[u8]| {
+                                let mut pos = v2.lower_bound(attr_path);
+                                while pos < v2.len() && v2.path(pos) == attr_path {
+                                    if let Some(entry) = v2.entry(pos) {
+                                        indexed_attributes.push(entry);
+                                    }
+                                    pos += 1;
+                                }
+                            };
+                            push_attr(b".gitattributes");
+                            for path in staged
+                                .iter()
+                                .map(|(p, _)| p.as_slice())
+                                .chain(old.iter().map(|e| e.path.as_slice()))
+                                .chain(new.iter().map(|e| e.path.as_slice()))
+                            {
+                                for (idx, &byte) in path.iter().enumerate() {
+                                    if byte == b'/' && checked_dirs.insert(&path[..idx]) {
+                                        attr_buf.clear();
+                                        attr_buf.extend_from_slice(&path[..idx]);
+                                        attr_buf.extend_from_slice(b"/.gitattributes");
+                                        push_attr(&attr_buf);
+                                    }
+                                }
+                            }
+                            indexed_attributes.sort_unstable_by(|a, b| {
+                                (&a.path, a.stage).cmp(&(&b.path, b.stage))
+                            });
+                        }
+                    }
+                }
+                legacy = Some(staged);
             }
         } else {
             let worktree_source = matches!(source, IndexToWorktree | TreeToWorktree(_));
@@ -1036,6 +1470,7 @@ impl Repository {
                     true,
                 )?;
                 worktree.enable_diff_warnings();
+                let no_monitor = monitor.is_none();
                 worktree.set_monitor(monitor.unwrap_or_default());
                 // Merge sorted baseline paths with borrowed index rows.
                 // Elide clean pairs on both sides, retaining copy sources
@@ -1047,11 +1482,44 @@ impl Repository {
                 worktree.enable_apfs_cache(&git, view.modified());
                 let mut dirs = crate::status::DirCache::new(&anchor);
                 let parallel_stat = checks.parallel_stat();
-                for pos in 0..view.len() {
+                #[cfg(not(target_os = "macos"))]
+                let only_dirty =
+                    from_index && parallel_stat && no_monitor && checks.covers_all_entries();
+                #[cfg(target_os = "macos")]
+                let only_dirty = false;
+                let dirty_list: Vec<usize> = if only_dirty {
+                    #[cfg(not(target_os = "macos"))]
+                    {
+                        checks.dirty_positions()
+                    }
+                    #[cfg(target_os = "macos")]
+                    {
+                        Vec::new()
+                    }
+                } else {
+                    Vec::new()
+                };
+                let mut next_idx = 0usize;
+                let iter_len = if only_dirty {
+                    dirty_list.len()
+                } else {
+                    view.len()
+                };
+                while next_idx < iter_len {
+                    let pos = if only_dirty {
+                        dirty_list[next_idx]
+                    } else {
+                        next_idx
+                    };
+                    next_idx += 1;
                     // A guarded row is plain and already verified
                     // against this index. There is no baseline tree to merge
                     // for index-to-worktree comparisons.
-                    if from_index && parallel_stat && checks.proven(&mut worktree, pos) {
+                    if !only_dirty
+                        && from_index
+                        && parallel_stat
+                        && checks.proven(&mut worktree, pos)
+                    {
                         continue;
                     }
                     let path = view.path(pos);
@@ -1215,9 +1683,6 @@ impl Repository {
                 use crate::status::cache_tree::{CacheTree, HeadView, head_view};
                 let mut head = match baseline {
                     Some((mut objects, root)) => {
-                        if view.len() >= 512 {
-                            objects.expect_long_walk();
-                        }
                         let cache = CacheTree::for_index(&view, hash)?;
                         let result = head_view(
                             &mut objects,
@@ -1438,30 +1903,35 @@ impl Repository {
             .filter(|entry| entry.stage == 0 && !entry.intent_to_add)
             .map(|entry| (entry.path.as_slice(), entry))
             .collect();
-        let (hashed, needed) =
-            if versions.is_empty() && touched.is_empty() && self.can_overlap_tree_diff() {
-                classify_similarity_odb(
-                    &mut changes,
-                    &before,
-                    &after,
-                    renames,
-                    request.similarity,
-                    &mut objects,
-                )?
-            } else {
-                classify_similarity(
-                    &mut changes,
-                    &before,
-                    &after,
-                    renames,
-                    request.similarity,
-                    |path| touched.contains(path),
-                    |entry, old| match (!old).then(|| versions.get(&entry.path)).flatten() {
-                        Some(version) => Ok(version.data.clone()),
-                        None => Ok(diff_blob(&mut objects, entry)?.data),
-                    },
-                )?
-            };
+        let needs_similarity = request.similarity.rewrites.is_some()
+            || ((renames.is_some() || request.similarity.active())
+                && changes.iter().any(|c| c.code == b'A')
+                && (request.similarity.active() || changes.iter().any(|c| c.code == b'D')));
+        let (hashed, needed) = if !needs_similarity {
+            (BTreeSet::new(), crate::RenameWarning::default())
+        } else if versions.is_empty() && touched.is_empty() && self.can_overlap_tree_diff() {
+            classify_similarity_odb(
+                &mut changes,
+                &before,
+                &after,
+                renames,
+                request.similarity,
+                &mut objects,
+            )?
+        } else {
+            classify_similarity(
+                &mut changes,
+                &before,
+                &after,
+                renames,
+                request.similarity,
+                |path| touched.contains(path),
+                |entry, old| match (!old).then(|| versions.get(&entry.path)).flatten() {
+                    Some(version) => Ok(version.data.clone()),
+                    None => Ok(diff_blob(&mut objects, entry)?.data),
+                },
+            )?
+        };
         report.needed_rename_limit = needed.needed;
         report.copies_from_modified_only = needed.modified_only;
         if let Some(id) = request.pickaxe.object {
@@ -2125,6 +2595,79 @@ pub(crate) struct PairAttributes<'a> {
     binary: bool,
 }
 
+/// Zero-allocation exact diffstat counts when one side is a pure line-aligned
+/// insertion or deletion relative to the other (identical prefix and suffix
+/// bytes at line boundaries). Falls back to `None` when both sides contain
+/// differing middle lines so full Myers alignment preserves exact parity.
+fn fast_pure_line_counts(old: &[u8], new: &[u8]) -> Option<(usize, usize)> {
+    if old == new {
+        return Some((0, 0));
+    }
+    let count_lines = |bytes: &[u8]| bytes.split_inclusive(|&b| b == b'\n').count();
+    if old.is_empty() {
+        return Some((count_lines(new), 0));
+    }
+    if new.is_empty() {
+        return Some((0, count_lines(old)));
+    }
+    let min_len = old.len().min(new.len());
+    let mut prefix = 0usize;
+    while prefix + 64 <= min_len && old[prefix..prefix + 64] == new[prefix..prefix + 64] {
+        prefix += 64;
+    }
+    while prefix < min_len && old[prefix] == new[prefix] {
+        prefix += 1;
+    }
+    if prefix > 0 && old[prefix - 1] != b'\n' {
+        prefix = old[..prefix]
+            .iter()
+            .rposition(|&b| b == b'\n')
+            .map_or(0, |i| i + 1);
+    }
+    let old_rem = &old[prefix..];
+    let new_rem = &new[prefix..];
+    if old_rem.is_empty() {
+        return Some((count_lines(new_rem), 0));
+    }
+    if new_rem.is_empty() {
+        return Some((0, count_lines(old_rem)));
+    }
+    let rem_min = old_rem.len().min(new_rem.len());
+    let mut suffix = 0usize;
+    while suffix + 64 <= rem_min
+        && old_rem[old_rem.len() - suffix - 64..old_rem.len() - suffix]
+            == new_rem[new_rem.len() - suffix - 64..new_rem.len() - suffix]
+    {
+        suffix += 64;
+    }
+    while suffix < rem_min
+        && old_rem[old_rem.len() - suffix - 1] == new_rem[new_rem.len() - suffix - 1]
+    {
+        suffix += 1;
+    }
+    if suffix > 0 {
+        let old_cut = old_rem.len() - suffix;
+        let new_cut = new_rem.len() - suffix;
+        let valid_boundary = (old_cut == 0 || old_rem[old_cut - 1] == b'\n')
+            && (new_cut == 0 || new_rem[new_cut - 1] == b'\n');
+        if !valid_boundary {
+            suffix = match old_rem[old_cut..].iter().position(|&b| b == b'\n') {
+                Some(nl) => suffix.saturating_sub(nl + 1),
+                None => 0,
+            };
+        }
+    }
+    let old_cut = old_rem.len() - suffix;
+    let new_cut = new_rem.len() - suffix;
+    if old_cut == 0 {
+        Some((count_lines(&new_rem[..new_cut]), 0))
+    } else if new_cut == 0 {
+        Some((0, count_lines(&old_rem[..old_cut])))
+    } else {
+        None
+    }
+}
+
 pub(crate) fn report_pair(
     report: &mut DiffReport,
     pair: &DiffPair<'_>,
@@ -2151,7 +2694,7 @@ pub(crate) fn report_pair(
         && !request.content.ignore_blank_lines
         && request.content.anchors.is_empty()
     {
-        crate::diff_options::counts::counts(old, new)
+        fast_pure_line_counts(old, new).or_else(|| crate::diff_options::counts::counts(old, new))
     } else {
         None
     };
@@ -3171,6 +3714,8 @@ pub(crate) struct ContentChecks<'a> {
     all_match: bool,
     #[cfg(not(target_os = "macos"))]
     dirty_count: usize,
+    #[cfg(not(target_os = "macos"))]
+    saw_gitlink: bool,
     trust: &'a crate::status::Trust,
 }
 
@@ -3182,8 +3727,6 @@ impl<'a> ContentChecks<'a> {
     const STAT_MAX_WINDOW: usize = 4 * 1024 * 1024;
     const PARALLEL_THRESHOLD: usize = 512;
     const MAX_WORKERS: usize = 12;
-    #[cfg(target_os = "linux")]
-    const IO_STAT_MAX_WORKERS: usize = 24;
 
     pub(crate) fn new(
         index: &'a IndexView,
@@ -3211,6 +3754,8 @@ impl<'a> ContentChecks<'a> {
             all_match: false,
             #[cfg(not(target_os = "macos"))]
             dirty_count: 0,
+            #[cfg(not(target_os = "macos"))]
+            saw_gitlink: false,
             trust,
         }
     }
@@ -3226,6 +3771,11 @@ impl<'a> ContentChecks<'a> {
     #[cfg(not(target_os = "macos"))]
     pub(crate) fn covers_all_entries(&self) -> bool {
         self.stat_start == 0 && self.stats.len() == self.index.len()
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    pub(crate) fn saw_gitlink(&self) -> bool {
+        self.saw_gitlink
     }
 
     #[cfg(not(target_os = "macos"))]
@@ -3435,9 +3985,10 @@ impl<'a> ContentChecks<'a> {
         if self.workers > 1 && start >= self.stat_start + self.stats.len() {
             self.stat_start = start;
             let count = (self.index.len() - start).min(Self::STAT_MAX_WINDOW);
-            let (stats, parallel) = self.stat_candidates_at(anchor, start, count);
+            let (stats, parallel, saw_gitlink) = self.stat_candidates_at(anchor, start, count);
             self.dirty_count = stats.iter().filter(|&&s| s != StatCheck::Match).count();
             self.all_match = start == 0 && stats.len() == self.index.len() && self.dirty_count == 0;
+            self.saw_gitlink |= saw_gitlink;
             self.stats = stats;
             return parallel;
         }
@@ -3450,83 +4001,40 @@ impl<'a> ContentChecks<'a> {
         anchor: &Anchor,
         start: usize,
         count: usize,
-    ) -> (Vec<StatCheck>, bool) {
+    ) -> (Vec<StatCheck>, bool, bool) {
         let trust = self.trust;
         let index = self.index;
         let mut result = vec![StatCheck::Read; count];
-        // Cold-dentry `lstat` is blocking disk I/O rather than CPU-bound, while
-        // warm RAM-cached `lstat` is hurt by spawning more threads than CPUs.
-        // Probe a tiny head+tail sample (64 entries, reused in `result`) on
-        // Linux large indexes to distinguish warm page cache (~0.2ms) from
-        // cold/evicted disk I/O (>=1.2ms) and scale up to 24 I/O workers only
-        // when disk I/O actually stalls.
+        let saw_gitlink = std::sync::atomic::AtomicBool::new(false);
+        // Match available CPUs without oversubscribing `openat2`/`close`
+        // across Linux `files_struct` locks, while letting medium repos
+        // (e.g. 3k–4k files) saturate all available cores.
         #[cfg(target_os = "linux")]
-        let (target_workers, head_done, tail_done, caller_dirs) = if count >= 4096 {
-            const PROBE_SIDE: usize = 32;
-            let mut dirs = crate::status::DirCache::new(anchor);
-            let probe_start = std::time::Instant::now();
-            for (offset, slot) in result[..PROBE_SIDE].iter_mut().enumerate() {
-                let pos = start + offset;
-                if index.plain(pos)
-                    && let Some(entry) = index.get(pos)
-                    && matches!(entry.mode, 0o100644 | 0o100755 | 0o120000)
-                    && trust.unchanged(pos, &entry, &mut dirs)
-                {
-                    *slot = StatCheck::Match;
-                }
-            }
-            let tail_base = count - PROBE_SIDE;
-            for (offset, slot) in result[tail_base..].iter_mut().enumerate() {
-                let pos = start + tail_base + offset;
-                if index.plain(pos)
-                    && let Some(entry) = index.get(pos)
-                    && matches!(entry.mode, 0o100644 | 0o100755 | 0o120000)
-                    && trust.unchanged(pos, &entry, &mut dirs)
-                {
-                    *slot = StatCheck::Match;
-                }
-            }
-            let elapsed = probe_start.elapsed();
-            let workers = if elapsed >= std::time::Duration::from_micros(1_200) {
-                (count / 2048).clamp(self.workers, Self::IO_STAT_MAX_WORKERS)
-            } else {
-                self.workers
-            };
-            (workers, PROBE_SIDE, PROBE_SIDE, Some(dirs))
-        } else {
-            (self.workers.min(count.div_ceil(1024).max(2)), 0, 0, None)
-        };
+        let target_workers = self.workers.min(count.div_ceil(256).max(2));
         #[cfg(not(target_os = "linux"))]
-        let (target_workers, head_done, tail_done, caller_dirs): (
-            usize,
-            usize,
-            usize,
-            Option<crate::status::DirCache<'_>>,
-        ) = (self.workers, 0, 0, None);
-        let rem_start = start + head_done;
-        let rem_count = count - head_done - tail_done;
+        let target_workers = self.workers;
         // Directory-aligned chunks avoid duplicate directory opens across
-        // workers; keep coarser chunks on warm/medium trees and finer
-        // balancing when scaled up for cold uneven trees.
-        let chunks = if target_workers > self.workers { 4 } else { 2 };
-        let ranges = partition_index_by_dir(index, rem_start, rem_count, target_workers * chunks);
+        // workers while keeping fine load balancing across uneven trees.
+        let ranges = partition_index_by_dir(index, start, count, target_workers * 4);
         let parallel_batch = ranges.len() > 1;
         let io_scope = crate::fsx::current_io_scope();
-        let mut tail = &mut result[head_done..count - tail_done];
+        let mut tail = result.as_mut_slice();
         type StatChunk<'b> = std::sync::Mutex<Option<(usize, &'b mut [StatCheck])>>;
         let mut work: Vec<StatChunk<'_>> = Vec::with_capacity(ranges.len());
         for (lo, hi) in ranges {
             let (chunk, rest) = tail.split_at_mut(hi - lo);
             tail = rest;
-            work.push(std::sync::Mutex::new(Some((rem_start + lo, chunk))));
+            work.push(std::sync::Mutex::new(Some((start + lo, chunk))));
         }
         let workers = target_workers.min(work.len());
         let next_idx = &std::sync::atomic::AtomicUsize::new(0);
         let work = &work;
+        let saw_gitlink_ref = &saw_gitlink;
         std::thread::scope(|scope| {
-            let run = move |io_scope, initial_dirs: Option<crate::status::DirCache<'_>>| {
+            let run = move |io_scope| {
                 let _guard = crate::fsx::enter_io_scope(io_scope);
-                let mut dirs = initial_dirs.unwrap_or_else(|| crate::status::DirCache::new(anchor));
+                let mut dirs = crate::status::DirCache::new(anchor);
+                let mut local_gitlink = false;
                 loop {
                     let idx = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     let Some(slot) = work.get(idx) else { break };
@@ -3534,24 +4042,33 @@ impl<'a> ContentChecks<'a> {
                         continue;
                     };
                     for (pos, clean) in (first..).zip(chunk) {
-                        if index.plain(pos)
+                        let mode = index.mode(pos);
+                        if mode == crate::submodule::GITLINK {
+                            local_gitlink = true;
+                        } else if index.plain(pos)
+                            && matches!(mode, 0o100644 | 0o100755 | 0o120000)
                             && let Some(entry) = index.get(pos)
-                            && matches!(entry.mode, 0o100644 | 0o100755 | 0o120000)
                             && trust.unchanged(pos, &entry, &mut dirs)
                         {
                             *clean = StatCheck::Match;
                         }
                     }
                 }
+                if local_gitlink {
+                    saw_gitlink_ref.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
             };
             for _ in 1..workers {
                 let io_scope = io_scope.clone();
-                let _ =
-                    std::thread::Builder::new().spawn_scoped(scope, move || run(io_scope, None));
+                let _ = std::thread::Builder::new().spawn_scoped(scope, move || run(io_scope));
             }
-            run(io_scope, caller_dirs);
+            run(io_scope);
         });
-        (result, parallel_batch)
+        (
+            result,
+            parallel_batch,
+            saw_gitlink.load(std::sync::atomic::Ordering::Relaxed),
+        )
     }
 
     fn stat_candidates(
@@ -3562,7 +4079,7 @@ impl<'a> ContentChecks<'a> {
     ) -> Vec<StatCheck> {
         #[cfg(not(target_os = "macos"))]
         {
-            let (stats, parallel) = self.stat_candidates_at(reader.anchor, start, count);
+            let (stats, parallel, _) = self.stat_candidates_at(reader.anchor, start, count);
             if parallel {
                 crate::status::record_parallel_stat_batch();
             }

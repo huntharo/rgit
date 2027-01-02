@@ -289,17 +289,138 @@ impl Repository {
         renames: Option<u8>,
         similarity: crate::SimilarityOptions,
     ) -> Result<Vec<RawDiff>, Error> {
+        #[cfg(not(target_os = "macos"))]
+        if !cached
+            && revision.is_none()
+            && !similarity.copies_harder
+            && paths.is_empty()
+            && !crate::diff::failpoint_active()
+            && self.config_bool("index.sparse")? != Some(true)
+            && self.config_bool("core.fsmonitor")? != Some(true)
+            && self.config_cow("core.fsmonitor").is_none()
+        {
+            let git = self.git_dir_anchor()?;
+            let hash = self.object_hash();
+            if let Some(rows) = crate::status::cache_tree::with_verified_v2_index_mtime(
+                &git,
+                hash,
+                |v2, modified| -> Result<Option<Vec<RawDiff>>, Error> {
+                    if v2.has_fsmonitor() || v2.len() < 512 {
+                        return Ok(None);
+                    }
+                    let wt = self.worktree_anchor()?;
+                    let policy = crate::status::StatPolicy::read(self, modified)?;
+                    let (dirty_list, saw_gitlink, parallel_batch) =
+                        v2.parallel_stat_dirty(&wt, &policy);
+                    if parallel_batch {
+                        crate::status::record_parallel_stat_batch();
+                    }
+                    if dirty_list.is_empty() && !saw_gitlink {
+                        self.inspection_execution_policy()?;
+                        crate::conversion::Config::read(&self.inner)?;
+                        crate::replace::for_reads(&self.inner)?;
+                        self.config_bool("core.sparseCheckout")?;
+                        return Ok(Some(Vec::new()));
+                    }
+                    Ok(None)
+                },
+            )? {
+                return Ok(rows);
+            }
+        }
+        if cached
+            && !similarity.copies_harder
+            && paths.is_empty()
+            && let Some(rev) = revision
+        {
+            let git = self.git_dir_anchor()?;
+            let common = self.common_anchor()?;
+            let hash = self.object_hash();
+            if let Some(rows) = crate::status::cache_tree::with_verified_v2_index(
+                &git,
+                hash,
+                |v2| -> Result<Vec<RawDiff>, Error> {
+                    use crate::status::cache_tree::{head_view_v2, staged_against_v2};
+                    let mut objects = InspectionObjects::new(self, &common)?;
+                    let root = objects.tree_id(self.resolve(rev)?, hash)?;
+                    let cache = v2.cache_tree();
+                    let head = head_view_v2(
+                        &mut objects,
+                        root,
+                        hash,
+                        v2,
+                        cache.as_ref(),
+                        crate::bomb_guard::BombGuardPolicy::for_repo(self)?,
+                    )?;
+                    let staged =
+                        staged_against_v2(&head.entries, v2, head.outside_shared(v2.len()));
+                    let old = head.entries;
+                    let target: Vec<IndexEntry> = staged
+                        .iter()
+                        .filter_map(|(path, _)| v2.stage_zero(path))
+                        .collect();
+                    let before = stage_zero(&old);
+                    let after = stage_zero(&target);
+                    let ignored = BTreeSet::new();
+                    let mut rows = compare(&before, &after, &ignored);
+                    if renames.is_some() || similarity.active() {
+                        pair_rows(
+                            &mut rows,
+                            &before,
+                            &after,
+                            renames,
+                            similarity,
+                            |entry, _| Ok(diff_blob(&mut objects, entry)?.data),
+                        )?;
+                    }
+                    rows.sort_by(|a, b| a.path.cmp(&b.path));
+                    if stats {
+                        collect_stats(&mut objects, &mut rows, &mut BTreeMap::new())?;
+                    }
+                    Ok(rows)
+                },
+            )? {
+                return Ok(rows);
+            }
+        }
+        let mut pending = crate::store::index::PendingChecksum::default();
+        let rows = self.diff_index_with_similarity_unverified(
+            revision,
+            paths,
+            cached,
+            stats,
+            renames,
+            similarity,
+            &mut pending,
+        );
+        // A damaged index outranks whatever it led to.
+        pending.finish()?;
+        rows
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn diff_index_with_similarity_unverified(
+        &self,
+        revision: Option<&BStr>,
+        paths: &[Vec<u8>],
+        cached: bool,
+        stats: bool,
+        renames: Option<u8>,
+        similarity: crate::SimilarityOptions,
+        pending: &mut crate::store::index::PendingChecksum,
+    ) -> Result<Vec<RawDiff>, Error> {
         let pairing = renames.is_some() || similarity.active();
         let specs = validate_paths(paths)?;
         let git = self.git_dir_anchor()?;
         let common = self.common_anchor()?;
         let hash = self.object_hash();
-        let (index, baseline) = self.read_index_view_with(&git, || -> Result<_, Error> {
-            let Some(rev) = revision else { return Ok(None) };
-            let mut objects = InspectionObjects::new(self, &common)?;
-            let root = objects.tree_id(self.resolve(rev)?, hash)?;
-            Ok(Some((objects, root)))
-        })?;
+        let (index, baseline) =
+            self.read_index_view_deferred(&git, pending, || -> Result<_, Error> {
+                let Some(rev) = revision else { return Ok(None) };
+                let mut objects = InspectionObjects::new(self, &common)?;
+                let root = objects.tree_id(self.resolve(rev)?, hash)?;
+                Ok(Some((objects, root)))
+            })?;
         let mut old = Vec::new();
         let mut target = Vec::new();
         let mut versions = BTreeMap::new();
@@ -418,7 +539,10 @@ impl Repository {
                 }
             }
             #[cfg(target_os = "macos")]
-            worktree.finish_apfs_cache();
+            {
+                pending.finish()?;
+                worktree.finish_apfs_cache();
+            }
         }
         let before = stage_zero(&old);
         let after = stage_zero(&target);
