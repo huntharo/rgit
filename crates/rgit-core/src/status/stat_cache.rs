@@ -117,7 +117,10 @@ pub(crate) struct DirCache<'a> {
 }
 
 impl<'a> DirCache<'a> {
+    #[cfg(not(target_os = "linux"))]
     const LIMIT: usize = 12;
+    #[cfg(target_os = "linux")]
+    const LINUX_CACHE_CAP: usize = 8;
 
     pub(crate) fn new(root: &'a Anchor) -> Self {
         Self {
@@ -131,40 +134,77 @@ impl<'a> DirCache<'a> {
     /// or special component) leave classification to the caller's slow path.
     pub(crate) fn get(&mut self, directory: &[u8]) -> Result<&Anchor, Error> {
         if directory.is_empty() {
+            #[cfg(not(target_os = "linux"))]
             while let Some((buf, _)) = self.held.pop() {
                 self.spare.push(buf);
             }
             return Ok(self.root);
         }
-        while let Some((path, _)) = self.held.last() {
-            if directory == path.as_slice()
-                || directory.starts_with(path) && directory.get(path.len()) == Some(&b'/')
+        // On Linux `Anchor::sub(directory)` resolves the entire relative path
+        // in one kernel-enforced `openat2(RESOLVE_NO_SYMLINKS | RESOLVE_BENEATH)`
+        // syscall (falling back to component-wise opens for >= PATH_MAX or
+        // ENOSYS). A tiny bounded LRU cache of leaf handles skips opening pure
+        // intermediate directories (cutting `openat2` + `close` by >2x on deep
+        // trees) while also avoiding re-opens when sorted index paths interleave
+        // a directory's direct files with its subdirectories (e.g. `d/a`, `d/sub/b`, `d/z`).
+        #[cfg(target_os = "linux")]
+        {
+            if let Some(idx) = self
+                .held
+                .iter()
+                .rposition(|(path, _)| path.as_slice() == directory)
             {
-                break;
-            }
-            if let Some((buf, _)) = self.held.pop() {
-                self.spare.push(buf);
-            }
-        }
-        let start = self.held.last().map_or(0, |(path, _)| path.len() + 1);
-        if start <= directory.len() {
-            for component in directory[start..].split(|&byte| byte == b'/') {
-                if self.held.len() >= Self::LIMIT {
-                    return Err(Error::UnsupportedCapability("directory cache depth"));
+                let last = self.held.len() - 1;
+                if idx != last {
+                    let entry = self.held.remove(idx);
+                    self.held.push(entry);
                 }
-                let next = self
-                    .held
-                    .last()
-                    .map_or(self.root, |(_, handle)| handle)
-                    .sub(component)?;
-                let end = self.held.last().map_or(0, |(path, _)| path.len() + 1) + component.len();
-                let mut key = self.spare.pop().unwrap_or_default();
-                key.clear();
-                key.extend_from_slice(&directory[..end]);
-                self.held.push((key, next));
+                return Ok(&self.held[last].1);
             }
+            let next = self.root.sub(directory)?;
+            if self.held.len() >= Self::LINUX_CACHE_CAP {
+                let (old, _) = self.held.remove(0);
+                self.spare.push(old);
+            }
+            let mut key = self.spare.pop().unwrap_or_default();
+            key.clear();
+            key.extend_from_slice(directory);
+            self.held.push((key, next));
+            Ok(&self.held[self.held.len() - 1].1)
         }
-        Ok(self.held.last().map_or(self.root, |(_, handle)| handle))
+        #[cfg(not(target_os = "linux"))]
+        {
+            while let Some((path, _)) = self.held.last() {
+                if directory == path.as_slice()
+                    || directory.starts_with(path) && directory.get(path.len()) == Some(&b'/')
+                {
+                    break;
+                }
+                if let Some((buf, _)) = self.held.pop() {
+                    self.spare.push(buf);
+                }
+            }
+            let start = self.held.last().map_or(0, |(path, _)| path.len() + 1);
+            if start <= directory.len() {
+                for component in directory[start..].split(|&byte| byte == b'/') {
+                    if self.held.len() >= Self::LIMIT {
+                        return Err(Error::UnsupportedCapability("directory cache depth"));
+                    }
+                    let next = self
+                        .held
+                        .last()
+                        .map_or(self.root, |(_, handle)| handle)
+                        .sub(component)?;
+                    let end =
+                        self.held.last().map_or(0, |(path, _)| path.len() + 1) + component.len();
+                    let mut key = self.spare.pop().unwrap_or_default();
+                    key.clear();
+                    key.extend_from_slice(&directory[..end]);
+                    self.held.push((key, next));
+                }
+            }
+            Ok(self.held.last().map_or(self.root, |(_, handle)| handle))
+        }
     }
 
     // On Windows, retaining child handles can prevent an ancestor rename
@@ -222,7 +262,9 @@ mod tests {
         let root = Anchor::open(temp.path(), Root::Worktree)?;
         let mut dirs = DirCache::new(&root);
         assert!(dirs.lstat(b"dir/sub/file")?.is_some());
-        #[cfg(unix)]
+        #[cfg(target_os = "linux")]
+        assert_eq!(dirs.held.len(), 1);
+        #[cfg(all(unix, not(target_os = "linux")))]
         assert_eq!(dirs.held.len(), 2);
         #[cfg(not(unix))]
         assert!(dirs.held.is_empty());
