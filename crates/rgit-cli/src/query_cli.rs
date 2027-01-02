@@ -898,8 +898,8 @@ pub(crate) fn run_rev_list_with_repo(
     if args.inputs.iter().any(|arg| arg == b"--alternate-refs")
         && let Some(paths) = rgit_core::environment::var_os("GIT_ALTERNATE_OBJECT_DIRECTORIES")
     {
-        let repo = Repository::discover_history(directory)?
-            .with_read_alternates(directory, &paths)?;
+        let repo =
+            Repository::discover_history(directory)?.with_read_alternates(directory, &paths)?;
         return rev_list(
             &repo,
             directory,
@@ -1234,6 +1234,7 @@ fn rev_list(
         && result.edges.is_empty()
         && result.boundary.is_empty()
     {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
         let hex_len = repo.object_hash().byte_len() * 2;
         let mut buf = Vec::with_capacity(result.commits.len().saturating_mul(hex_len + end.len()));
         let mut hex = [0u8; 64];
@@ -1244,7 +1245,8 @@ fn rev_list(
                 .iter_mut()
                 .zip(entry.id.as_bytes())
             {
-                *pair = rgit_kernel::oid::hex_byte(byte);
+                pair[0] = HEX[usize::from(byte >> 4)];
+                pair[1] = HEX[usize::from(byte & 0x0f)];
             }
             buf.extend_from_slice(&hex[..hex_len]);
             buf.extend_from_slice(end);

@@ -1639,11 +1639,7 @@ pub(crate) fn run_tag_fast(
     if !is_fast_tag_candidate(args) {
         return Ok(None);
     }
-    if args
-        .output
-        .color
-        .mode_from_settings(b"tag", &[])?
-        .enabled()
+    if args.output.color.mode_from_settings(b"tag", &[])?.enabled()
         || effective_color_is_always_or_invalid(repo, external, b"tag")
     {
         return Ok(None);
@@ -1658,8 +1654,7 @@ pub(crate) fn run_tag_fast(
 }
 
 pub(crate) fn is_fast_log_candidate(args: &Log) -> bool {
-    args.pretty.is_oneline()
-        && !args.pretty.has_explicit_format()
+    args.pretty.is_plain_oneline()
         && !args.mode.walk_reflogs
         && !args.targets.graph
         && !args.search_display.follow
@@ -1717,7 +1712,8 @@ pub(crate) fn run_log_fast(
         || walk.uses_graph_selection()
         || walk.left_right
         || walk.full_history
-        || walk.rewrite_merges()
+        || walk.simplify_merges
+        || walk.simplify_by_decoration
         || walk.merges
         || walk.no_merges
         || walk.min_parents.is_some()

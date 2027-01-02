@@ -1985,7 +1985,12 @@ fn apply_memory_backstop_for_repo(repo: &Repository) -> Result<()> {
         return Ok(());
     }
     let policy = rgit_core::BombGuardPolicy::for_repo(repo)?;
-    let _ = rgit_core::apply_process_memory_backstop(policy.memory_limit)?;
+    // Validate and honor any explicit `rgit.bombGuardMemoryLimit` config, but
+    // skip Linux cgroup/meminfo probing on bounded pure-read fast paths that
+    // never expand trees or inflate blobs.
+    if policy.memory_limit.is_some() {
+        let _ = rgit_core::apply_process_memory_backstop(policy.memory_limit)?;
+    }
     Ok(())
 }
 
@@ -3127,8 +3132,9 @@ fn try_run_fast_read(
                 if fast_color_is_always_or_invalid(&repo, external, b"ui") {
                     return Ok(None);
                 }
-                let format =
-                    rgit_core::ref_format::Format::parse("%(objectname) %(objecttype)\t%(refname)")?;
+                let format = rgit_core::ref_format::Format::parse(
+                    "%(objectname) %(objecttype)\t%(refname)",
+                )?;
                 let mut warnings = Vec::new();
                 let rows = repo.ref_rows_with_warnings(
                     &rgit_core::ref_format::RefQuery {

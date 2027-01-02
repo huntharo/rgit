@@ -65,8 +65,11 @@ impl PrettyArgs {
         self.color.fast_parse_flag(flag)
     }
 
-    pub(crate) fn has_explicit_format(&self) -> bool {
-        !self.format.format.is_empty()
+    pub(crate) fn is_plain_oneline(&self) -> bool {
+        self.format.oneline
+            && self.format.format.iter().all(|spec| spec == "oneline")
+            && self.format.date.is_none()
+            && self.format.expand_tabs.is_none()
     }
 
     pub(crate) fn encoding_arg(&self) -> Option<&str> {
