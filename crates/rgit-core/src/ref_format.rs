@@ -1335,6 +1335,153 @@ impl Repository {
         Ok(result)
     }
 
+    /// Fast single-pass listing for plain `branch`, `branch -a`, and `branch -r`
+    /// without color, verbose, filters, format, or sort overrides.
+    ///
+    /// Returns `Ok(true)` after appending formatted lines to `out`, or `Ok(false)`
+    /// (leaving `out` untouched) when detached HEAD or linked worktrees require
+    /// the full `list_branches` path.
+    pub fn fast_branch_listing(
+        &self,
+        locals: bool,
+        remotes: bool,
+        out: &mut Vec<u8>,
+    ) -> Result<bool, Error> {
+        use crate::store::refs::RefView;
+
+        let mut prefixes = Vec::with_capacity(2);
+        if locals {
+            prefixes.push(b"refs/heads/".to_vec());
+        }
+        if remotes {
+            prefixes.push(b"refs/remotes/".to_vec());
+        }
+        if prefixes.is_empty() {
+            return Ok(true);
+        }
+        let view = RefView::open_for(&self.inner, Some(prefixes))?;
+        let (head, _) = self.inner.head_in(&view)?;
+        if locals && head.is_none() {
+            // Detached HEAD requires reflog inspection for its label.
+            return Ok(false);
+        }
+        if locals && self.inner.shared().lstat(b"worktrees")?.is_some() {
+            // Linked worktrees may mark branches with `+ ` via worktree HEADs.
+            return Ok(false);
+        }
+        let mut symrefs = BTreeMap::new();
+        let listed = view.list_strict(false, Some(&mut symrefs))?;
+        let head = match head {
+            Some(branch) if symrefs.contains_key(&branch) => Some(view.referent(&branch)),
+            other => other,
+        };
+        let short_target = |full: &[u8]| -> &[u8] {
+            [b"refs/heads/".as_slice(), b"refs/remotes/", b"refs/tags/"]
+                .into_iter()
+                .find_map(|prefix| full.strip_prefix(prefix))
+                .unwrap_or(full)
+        };
+        out.reserve(listed.len().saturating_mul(32));
+        for row in listed {
+            let full = row.name.as_ref();
+            let display = if let Some(short) = full.strip_prefix(b"refs/heads/") {
+                if !locals {
+                    continue;
+                }
+                short
+            } else if let Some(short) = full.strip_prefix(b"refs/remotes/") {
+                if !remotes {
+                    continue;
+                }
+                if locals { &full[b"refs/".len()..] } else { short }
+            } else {
+                continue;
+            };
+            let current = locals && head.as_deref() == Some(full);
+            out.extend_from_slice(if current { b"* " } else { b"  " });
+            out.extend_from_slice(display);
+            if let Some(target) = symrefs.get(full) {
+                let end = view.referent(target);
+                out.extend_from_slice(b" -> ");
+                out.extend_from_slice(short_target(&end));
+            }
+            out.push(b'\n');
+        }
+        Ok(true)
+    }
+
+    /// Fast single-pass listing for patternless `tag --sort=<key>` when `<key>`
+    /// sorts purely on refname (e.g. `-v:refname`, `v:refname`, `-refname`,
+    /// `refname`). Avoids `Format::parse`, `Context` maps, and `RefRows.ends`.
+    /// Returns `Ok(false)` (leaving `out` untouched) for any other sort key.
+    pub fn fast_tag_list_sorted(
+        &self,
+        sort_specs: &[String],
+        ignore_case: bool,
+        out: &mut Vec<u8>,
+    ) -> Result<bool, Error> {
+        use crate::store::refs::RefView;
+
+        let parsed = sort_specs
+            .iter()
+            .map(|key| SortKey::parse(key))
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let direct = match parsed.as_slice() {
+            [] => (0usize, false, false),
+            [key] if !key.atom.deref => match key.atom.field {
+                Field::RefName(Name::Full) => (0usize, key.version, key.descending),
+                Field::RefName(Name::Lstrip(n)) if n >= 0 => {
+                    (n as usize, key.version, key.descending)
+                }
+                _ => return Ok(false),
+            },
+            _ => return Ok(false),
+        };
+        let (strip, version, descending) = direct;
+        let refs = RefView::open_for(&self.inner, Some(vec![b"refs/tags/".to_vec()]))?;
+        let mut listed = refs.list_strict(false, None)?;
+        listed.retain(|row| row.name.starts_with(b"refs/tags/"));
+        let compare_text = |left: &[u8], right: &[u8]| {
+            if ignore_case {
+                left.iter()
+                    .map(u8::to_ascii_lowercase)
+                    .cmp(right.iter().map(u8::to_ascii_lowercase))
+            } else {
+                left.cmp(right)
+            }
+        };
+        if !parsed.is_empty() || ignore_case {
+            #[inline]
+            fn slice_for(name: &[u8], strip: usize) -> &[u8] {
+                if strip == 0 {
+                    name
+                } else if strip == 2 && name.starts_with(b"refs/tags/") {
+                    &name[10..]
+                } else {
+                    lstrip_slice(name, strip)
+                }
+            }
+            listed.sort_unstable_by(|left, right| {
+                let (a, b) = (slice_for(&left.name, strip), slice_for(&right.name, strip));
+                let order = if version {
+                    version_compare(a, b)
+                } else {
+                    compare_text(a, b)
+                };
+                if order != Ordering::Equal {
+                    return if descending { order.reverse() } else { order };
+                }
+                compare_text(&left.name, &right.name).then_with(|| left.name.cmp(&right.name))
+            });
+        }
+        out.reserve(listed.len().saturating_mul(24));
+        for row in listed {
+            out.extend_from_slice(&row.name[b"refs/tags/".len()..]);
+            out.push(b'\n');
+        }
+        Ok(true)
+    }
+
     /// Select, filter, sort and render references. Each returned row is the
     /// formatted text without a line terminator.
     pub fn ref_rows(&self, query: &RefQuery<'_>) -> Result<Vec<Vec<u8>>, Error> {
@@ -1841,6 +1988,10 @@ impl Repository {
                 .headers
                 .reserve(ids.len().saturating_sub(context.headers.len()));
             ids.retain(|id| !context.headers.contains_key(id));
+            #[cfg(unix)]
+            if ids.len() >= 128 {
+                context.objects()?.prepare_parallel_reads(ids.len());
+            }
             context.batch_headers(&ids)?;
         }
         let count = candidates.len().min(limit);
@@ -1851,6 +2002,71 @@ impl Repository {
             bytes: Vec::with_capacity(count.saturating_mul(96)),
             ends: Vec::with_capacity(count),
         };
+        let is_default_for_each_ref = query.quote.is_none()
+            && matches!(
+                query.format.nodes.as_slice(),
+                [
+                    Node::Atom(Atom {
+                        deref: false,
+                        field: Field::ObjectName(Abbrev::Full),
+                    }),
+                    Node::Literal(sp),
+                    Node::Atom(Atom {
+                        deref: false,
+                        field: Field::ObjectType,
+                    }),
+                    Node::Literal(tab),
+                    Node::Atom(Atom {
+                        deref: false,
+                        field: Field::RefName(Name::Full),
+                    }),
+                ] if sp.as_slice() == b" " && tab.as_slice() == b"\t"
+            );
+        let is_strip2_refname = query.quote.is_none()
+            && matches!(
+                query.format.nodes.as_slice(),
+                [Node::Atom(Atom {
+                    deref: false,
+                    field: Field::RefName(Name::Lstrip(2)),
+                })]
+            );
+        if is_default_for_each_ref {
+            let mut hex = [0u8; 64];
+            for candidate in candidates.iter().take(limit) {
+                let (kind, _) = context.metadata(candidate.id)?;
+                let kind_bytes: &[u8] = match kind {
+                    ObjectKind::Commit => b"commit",
+                    ObjectKind::Tree => b"tree",
+                    ObjectKind::Blob => b"blob",
+                    ObjectKind::Tag => b"tag",
+                };
+                let line = &mut output.bytes;
+                line.extend_from_slice(full_hex(candidate.id, &mut hex));
+                line.push(b' ');
+                line.extend_from_slice(kind_bytes);
+                line.push(b'\t');
+                line.extend_from_slice(candidate.label.as_deref().unwrap_or(&candidate.name));
+                line.push(b'\n');
+                output.ends.push(line.len());
+            }
+            return Ok(output);
+        }
+        if is_strip2_refname {
+            for candidate in candidates.iter().take(limit) {
+                let line = &mut output.bytes;
+                let text = match &candidate.label {
+                    Some(label) => label.as_ref(),
+                    None => candidate
+                        .name
+                        .strip_prefix(b"refs/tags/")
+                        .unwrap_or_else(|| lstrip_slice(&candidate.name, 2)),
+                };
+                line.extend_from_slice(text);
+                line.push(b'\n');
+                output.ends.push(line.len());
+            }
+            return Ok(output);
+        }
         let mut value = Vec::new();
         for candidate in candidates.iter().take(limit) {
             let mut loaded = RowObjects::default();
