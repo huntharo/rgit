@@ -116,6 +116,8 @@ mod wave24_pathlog_combined;
 mod wave24_status_checkout_diff;
 #[path = "core_suite/wave24_unindexed_walk_pack_idx.rs"]
 mod wave24_unindexed_walk_pack_idx;
+#[path = "core_suite/wave25_pathlog_merge_show.rs"]
+mod wave25_pathlog_merge_show;
 #[path = "core_suite/wave25_startup_short_cmds.rs"]
 mod wave25_startup_short_cmds;
 mod wave26_28_mbt;
