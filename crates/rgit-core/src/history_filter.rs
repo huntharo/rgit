@@ -2166,7 +2166,7 @@ impl Repository {
             // The commits decide whenever a commit-graph row disagrees with
             // one of them, or cannot be read.
             Err(Error::Other(error)) if error.is::<crate::rev_list::StaleGraph>() => {
-                if let Some(slot) = combined_ctx.as_deref_mut() {
+                if let Some(slot) = combined_ctx {
                     *slot = None;
                 }
                 self.history_filtered_from(revisions, options, mailmap, separate, false, None)
@@ -3047,7 +3047,7 @@ impl Repository {
         pickaxe: &mut Option<HistoryPickaxe>,
         mailmap: Option<&Mailmap>,
         limits: GraphLimits,
-        mut combined_ctx: Option<&mut Option<crate::combined_diff::CombinedContext>>,
+        combined_ctx: Option<&mut Option<crate::combined_diff::CombinedContext>>,
     ) -> Result<Option<Vec<HistoryEntry>>, Error> {
         let walk = &options.walk;
         let paths = options.paths;
@@ -3128,7 +3128,7 @@ impl Repository {
                     pickaxe,
                     mailmap,
                     limits,
-                    combined_ctx.as_deref_mut(),
+                    combined_ctx,
                 )
             },
         ) {
@@ -3296,10 +3296,15 @@ impl Repository {
         if walk.first_parent && waits && tips.len() > 1 {
             return Ok(None);
         }
-        // Promote pack windows only for unbounded or large walks; small
-        // bounded pages avoid eagerly loading full pack indexes.
-        if (options.follow || limited) && walk.max_count.is_none_or(|n| n > 64) {
+        if options.follow || limited {
             changes.objects.expect_long_walk();
+        }
+        // Promote compact 16B CDAT suffixes for medium non-path graphs on
+        // wider pages (`limit > 100`) so traversal avoids thousands of
+        // unbuffered 16-byte `pread64`s without paying a multi-MiB copy on
+        // short `-n 50` pages.
+        if !limited && rows.len() <= 250_000 && limit > 100 {
+            rows.promote_wide_non_path();
         }
         let positions: Vec<_> = tips.iter().map(|tip| tip.0).collect();
         let mut renamed = None;
@@ -3710,7 +3715,7 @@ impl Repository {
                 }
             }
         }
-        let mut combined_pairs: Vec<(u32, [u32; 2])> = Vec::new();
+        let mut combined_pairs: Vec<(ObjectId, [ObjectId; 2], ObjectId, [u32; 2])> = Vec::new();
         if !batched_rows.is_empty() {
             let Some(payloads) = walker.batch_commits(&batched_rows)? else {
                 return Ok(None);
@@ -3719,10 +3724,8 @@ impl Repository {
             if combined_ctx.is_some() {
                 combined_pairs.reserve(batched_rows.len());
             }
-            for (((pos, raw_parents), source), data) in batched_rows
-                .into_iter()
-                .zip(batched_sources)
-                .zip(payloads)
+            for (((_, raw_parents), source), (id, display_parents, tree, data)) in
+                batched_rows.into_iter().zip(batched_sources).zip(payloads)
             {
                 commit_bytes = commit_bytes.saturating_add(data.len());
                 if commit_bytes > 512 * 1024 * 1024 {
@@ -3730,21 +3733,17 @@ impl Repository {
                 }
                 if combined_ctx.is_some()
                     && let [p0, p1] = *raw_parents.as_slice()
+                    && let [pid0, pid1] = *display_parents.as_slice()
                 {
-                    combined_pairs.push((pos, [p0, p1]));
+                    combined_pairs.push((id, [pid0, pid1], tree, [p0, p1]));
                 }
-                let id = walker.graph.id(pos);
                 entries.push(HistoryEntry {
                     id,
                     shallow: false,
                     abbreviation: abbreviations.abbreviate(id)?,
                     source: tips[source].1.clone(),
                     data,
-                    display_parents: raw_parents
-                        .as_slice()
-                        .iter()
-                        .map(|&p| walker.graph.id(p))
-                        .collect(),
+                    display_parents,
                     graph_parents: None,
                     skipped_graph_rows: Vec::new(),
                     decorations: decorations.remove(&id).unwrap_or_default(),
@@ -3775,7 +3774,7 @@ impl Repository {
                 return Ok(None);
             }
         } else if !starts.is_empty() {
-            let db = self.inner.object_database()?;
+            let db = crate::replace::without_objects(|| self.inner.object_database())?;
             if !rows.covered(&db, &starts)? {
                 return Ok(None);
             }
@@ -3784,35 +3783,35 @@ impl Repository {
             && !combined_pairs.is_empty()
             && rows.check_query().is_ok()
         {
-            let mut parent_positions: Vec<u32> = combined_pairs
-                .iter()
-                .flat_map(|(_, [p0, p1])| [*p0, *p1])
-                .filter(|&p| (p as usize) < rows.len())
-                .collect();
-            parent_positions.sort_unstable();
-            parent_positions.dedup();
-            let covered = if parent_positions.is_empty() {
-                true
-            } else {
-                let db = self.inner.object_database()?;
-                rows.covered(&db, &parent_positions)?
-            };
-            if covered {
-                let mut known_trees = IdMap::default();
-                known_trees.reserve(combined_pairs.len() * 3);
-                for (pos, [p0, p1]) in combined_pairs {
-                    if let Ok(tree) = walker.tree_cached(pos) {
-                        known_trees.insert(walker.graph.id(pos), tree);
+            // Reuse the already-open warm pack catalog to confirm unique
+            // non-merge parents exist locally (via 1-probe interpolation
+            // search, zero extra ObjectDatabase/packed-refs opens) and pull
+            // their tree OIDs straight from CDAT (zero parent commit pack
+            // decompression).
+            let mut known_trees = IdMap::default();
+            known_trees.reserve(combined_pairs.len() * 3);
+            for &(id, _, tree, _) in &combined_pairs {
+                known_trees.insert(id, tree);
+            }
+            let mut covered = true;
+            for (_, [pid0, pid1], _, [p0, p1]) in combined_pairs {
+                for (pid, p) in [(pid0, p0), (pid1, p1)] {
+                    if known_trees.contains_key(&pid) || (p as usize) >= rows.len() {
+                        continue;
                     }
-                    for p in [p0, p1] {
-                        let pid = walker.graph.id(p);
-                        if !known_trees.contains_key(&pid)
-                            && let Ok(tree) = walker.tree_cached(p)
-                        {
-                            known_trees.insert(pid, tree);
-                        }
+                    if !walker.changes.objects.contains_local(pid)? {
+                        covered = false;
+                        break;
+                    }
+                    if let Ok(ptree) = walker.tree_cached(p) {
+                        known_trees.insert(pid, ptree);
                     }
                 }
+                if !covered {
+                    break;
+                }
+            }
+            if covered {
                 *slot = Some(crate::combined_diff::CombinedContext::new(
                     walker.changes,
                     known_trees,
@@ -3971,16 +3970,10 @@ impl Repository {
         let mut sources = IdMap::default();
         let mut ready = BinaryHeap::new();
         let mut queued = IdMap::default();
-        let retain_on_queue = !limited || options.filters.requires_commit();
+        let mut promoted_idx = false;
         for (index, &(tip, _)) in tips.iter().enumerate() {
             sources.entry(tip).or_insert(index);
-            load(
-                tip,
-                retain_on_queue,
-                &mut nodes,
-                &mut changes.objects,
-                &mut retained,
-            )?;
+            load(tip, true, &mut nodes, &mut changes.objects, &mut retained)?;
             let time = nodes[&tip].time;
             if !filter.too_old(time) && queued.insert(tip, ()).is_none() {
                 ready.push((time, Reverse(queued.len()), tip));
@@ -3994,6 +3987,12 @@ impl Repository {
         let mut entries = Vec::new();
 
         while let Some((time, _, id)) = ready.pop() {
+            if limited && !promoted_idx && nodes.len() >= 64 {
+                promoted_idx = true;
+                changes.objects.expect_long_walk();
+                #[cfg(unix)]
+                changes.objects.prepare_parallel_reads(4096);
+            }
             if filter.too_old(time) {
                 if let Some(node) = nodes.get_mut(&id)
                     && let Some(dropped) = node.data.take()
@@ -4022,7 +4021,7 @@ impl Repository {
                     for &parent in follow_candidates {
                         load(
                             parent,
-                            false,
+                            true,
                             &mut nodes,
                             &mut changes.objects,
                             &mut retained,
@@ -4041,13 +4040,20 @@ impl Repository {
             } else {
                 (true, LazyParents::from_slice(follow_candidates))
             };
+            if !show
+                && let Some(node) = nodes.get_mut(&id)
+                && let Some(dropped) = node.data.take()
+            {
+                retained = retained.saturating_sub(dropped.len());
+            }
             let merge = all_parents.len() > 1;
             let mut commit_data = None;
             let mut selected = show
                 && walk.selects_parent_count(all_parents.len())
                 && filter.within_date_filter(time);
             if selected && options.filters.requires_commit() {
-                let data = take_or_read_commit(id, &mut nodes, &mut changes.objects, &mut retained)?;
+                let data =
+                    take_or_read_commit(id, &mut nodes, &mut changes.objects, &mut retained)?;
                 selected = filter.matches_with_mailmap(&Commit::parse(&data, hash)?, mailmap)?;
                 commit_data = Some(data);
             }
@@ -4177,7 +4183,7 @@ impl Repository {
                 if queued.insert(parent, ()).is_none() {
                     load(
                         parent,
-                        retain_on_queue,
+                        true,
                         &mut nodes,
                         &mut changes.objects,
                         &mut retained,

@@ -491,7 +491,11 @@ impl Log {
             Some(ctx) => CombinedHistory::with_context(repo, ctx),
             None => CombinedHistory::new(repo),
         };
-        let full_hex = self.pretty.abbrev() == Some(usize::MAX);
+        let full_hex = self.order.no_abbrev
+            || self
+                .pretty
+                .abbrev()
+                .is_some_and(|n| n >= repo.object_hash().byte_len() * 2);
         let mut ids = (!full_hex)
             .then(|| repo.abbreviations(self.pretty.abbrev()))
             .transpose()?;

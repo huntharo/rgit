@@ -594,10 +594,154 @@ fn intersect_pair(
             d1.as_deref().map_or(&[], Vec::as_slice),
             d2.as_deref().map_or(&[], Vec::as_slice),
         ];
-        step_three_way_triplet(0, &prefix, slices, hash, &mut budget, &mut out, &mut pending)?;
+        step_three_way_triplet(
+            0,
+            &prefix,
+            slices,
+            hash,
+            &mut budget,
+            &mut out,
+            &mut pending,
+        )?;
     }
     out.sort_unstable_by(|a, b| a.path().cmp(b.path()));
     Ok(out)
+}
+
+#[cfg(unix)]
+struct SharedTrees {
+    cache: std::sync::RwLock<(crate::inspection::IdMap<std::sync::Arc<Vec<u8>>>, usize)>,
+}
+
+#[cfg(unix)]
+impl SharedTrees {
+    const MAX_BYTES: usize = 64 * 1024 * 1024;
+
+    fn from_cache(
+        cache: &mut crate::inspection::IdMap<std::sync::Arc<Vec<u8>>>,
+        bytes: &mut usize,
+    ) -> Self {
+        let taken = std::mem::take(cache);
+        let taken_bytes = std::mem::replace(bytes, 0);
+        Self {
+            cache: std::sync::RwLock::new((taken, taken_bytes)),
+        }
+    }
+
+    fn into_cache(
+        self,
+        cache: &mut crate::inspection::IdMap<std::sync::Arc<Vec<u8>>>,
+        bytes: &mut usize,
+    ) {
+        if let Ok((map, len)) = self.cache.into_inner() {
+            *cache = map;
+            *bytes = len;
+        }
+    }
+
+    fn get(
+        &self,
+        id: crate::ObjectId,
+        local: &mut crate::inspection::IdMap<std::sync::Arc<Vec<u8>>>,
+        reader: &mut crate::inspection::InspectionObjects,
+    ) -> Result<std::sync::Arc<Vec<u8>>, crate::Error> {
+        if let Some(hit) = local.get(&id) {
+            return Ok(std::sync::Arc::clone(hit));
+        }
+        if let Ok(guard) = self.cache.read()
+            && let Some(hit) = guard.0.get(&id)
+        {
+            let arc = std::sync::Arc::clone(hit);
+            if local.len() < 4096 {
+                local.insert(id, std::sync::Arc::clone(&arc));
+            }
+            return Ok(arc);
+        }
+        let (kind, data) = reader.read(id)?;
+        if kind != crate::ObjectKind::Tree {
+            return Err(crate::Error::UnexpectedKind {
+                expected: crate::ObjectKind::Tree,
+                actual: kind,
+            });
+        }
+        let arc = std::sync::Arc::new(data);
+        if local.len() < 4096 {
+            local.insert(id, std::sync::Arc::clone(&arc));
+        }
+        if let Ok(mut guard) = self.cache.write() {
+            if guard.1.saturating_add(arc.len()) > Self::MAX_BYTES {
+                guard.0.clear();
+                guard.1 = 0;
+            }
+            let len = arc.len();
+            if guard.0.insert(id, std::sync::Arc::clone(&arc)).is_none() {
+                guard.1 = guard.1.saturating_add(len);
+            }
+        }
+        Ok(arc)
+    }
+}
+
+#[cfg(unix)]
+fn run_triplet_chunk(
+    chunk: &[(usize, [crate::ObjectId; 3])],
+    reader: &mut crate::inspection::InspectionObjects,
+    shared: &SharedTrees,
+    hash: crate::HashKind,
+) -> Result<Vec<(usize, Vec<CombinedRow>)>, crate::Error> {
+    let mut local: crate::inspection::IdMap<std::sync::Arc<Vec<u8>>> = Default::default();
+    let mut results = Vec::with_capacity(chunk.len());
+    let mut pending: Vec<PendingTriplet> = Vec::new();
+    for &(merge_idx, [left, right, result]) in chunk {
+        pending.clear();
+        pending.push((
+            merge_idx,
+            Vec::new(),
+            [Some(left), Some(right), Some(result)],
+        ));
+        let mut budget = 16_000_000usize;
+        let mut out = Vec::new();
+        while let Some((_, prefix, ids)) = pending.pop() {
+            if ids[..2].contains(&ids[2]) {
+                continue;
+            }
+            let d0 = match ids[0] {
+                Some(id) if !id.is_empty_tree() => Some(shared.get(id, &mut local, reader)?),
+                _ => None,
+            };
+            let d1 = if ids[1] == ids[0] {
+                d0.clone()
+            } else {
+                match ids[1] {
+                    Some(id) if !id.is_empty_tree() => Some(shared.get(id, &mut local, reader)?),
+                    _ => None,
+                }
+            };
+            let d2 = match ids[2] {
+                Some(id) if !id.is_empty_tree() => Some(shared.get(id, &mut local, reader)?),
+                _ => None,
+            };
+            let slices: [&[u8]; 3] = [
+                d0.as_deref().map_or(&[], Vec::as_slice),
+                d1.as_deref().map_or(&[], Vec::as_slice),
+                d2.as_deref().map_or(&[], Vec::as_slice),
+            ];
+            step_three_way_triplet(
+                merge_idx,
+                &prefix,
+                slices,
+                hash,
+                &mut budget,
+                &mut out,
+                &mut pending,
+            )?;
+        }
+        if out.len() > 1 {
+            out.sort_unstable_by(|a, b| a.path().cmp(b.path()));
+        }
+        results.push((merge_idx, out));
+    }
+    Ok(results)
 }
 
 /// Reuse the object reader, verified commit->tree map, and bounded tree cache
@@ -692,9 +836,11 @@ impl<'a> CombinedHistory<'a> {
         let mut missing_commits = Vec::new();
         let mut seen_missing = crate::history_filter::IdSet::default();
         for entry in entries {
-            if !self.known_trees.contains_key(&entry.id) {
+            if let std::collections::hash_map::Entry::Vacant(slot) =
+                self.known_trees.entry(entry.id)
+            {
                 let tree = crate::log_show::Commit::parse(&entry.data, hash)?.tree;
-                self.known_trees.insert(entry.id, tree);
+                slot.insert(tree);
             }
         }
         for entry in entries {
@@ -738,31 +884,98 @@ impl<'a> CombinedHistory<'a> {
             }
         }
 
-        // 2. Build level-0 root triplets and process level-by-level:
-        //    - I/O: one sorted `.idx` `batch_read_exact` pass per tree depth
-        //      on the single warm delta cache (zero cold worker delta caches,
-        //      zero `.idx` thrashing, zero `Arc::from(Vec)` buffer copies).
-        //    - CPU: parallel in-memory 3-way tree comparison across workers
-        //      when the batch is wide enough to amortize synchronization.
-        let mut out: Vec<Vec<CombinedRow>> = (0..entries.len()).map(|_| Vec::new()).collect();
-        let mut budgets: Vec<usize> = vec![16_000_000; entries.len()];
-        let mut pending: Vec<PendingTriplet> = Vec::with_capacity(entries.len());
+        // 2. Build root triplets. When we have enough merges and multiple CPU
+        //    cores, run parallel workers with cloned readers sharing promoted
+        //    pack indexes plus zero-copy `Arc<Vec<u8>>` L1/L2 tree caches so
+        //    both `.idx` lookups and zlib decompression scale across cores.
+        //    For small batches or single-core hosts, stay on the warm reader
+        //    using level-by-level sorted `.idx` `batch_read_exact`.
+        let mut triplets: Vec<(usize, [crate::ObjectId; 3])> = Vec::with_capacity(entries.len());
         for (idx, entry) in entries.iter().enumerate() {
             let left = self.known_trees[&entry.display_parents[0]];
             let right = self.known_trees[&entry.display_parents[1]];
             let result = self.known_trees[&entry.id];
             if result != left && result != right {
-                pending.push((idx, Vec::new(), [Some(left), Some(right), Some(result)]));
+                triplets.push((idx, [left, right, result]));
             }
+        }
+        let mut out: Vec<Vec<CombinedRow>> = (0..entries.len()).map(|_| Vec::new()).collect();
+        if triplets.is_empty() {
+            return Ok(Some(out));
         }
 
         #[cfg(unix)]
         let workers = std::thread::available_parallelism()
-            .map_or(1, |n| n.get().min(8).min(entries.len() / 4));
+            .map_or(1, |n| n.get().min(8).min(triplets.len() / 4));
         #[cfg(not(unix))]
         let workers = 1usize;
-        let mut used_workers = false;
 
+        #[cfg(unix)]
+        if entries.len() >= 8 && workers >= 2 {
+            walk.objects
+                .prepare_parallel_reads(entries.len().saturating_mul(16).max(2048));
+            let shared = SharedTrees::from_cache(&mut self.tree_cache, &mut self.tree_cache_bytes);
+            let io = crate::fsx::current_io_scope();
+            let chunk_len = triplets.len().div_ceil(workers);
+            let chunks: Vec<&[(usize, [crate::ObjectId; 3])]> =
+                triplets.chunks(chunk_len).collect();
+            let mut spawned_workers = false;
+            type ChunkBatch = Vec<(usize, Vec<CombinedRow>)>;
+            let partials: Result<Vec<ChunkBatch>, crate::Error> = std::thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(chunks.len().saturating_sub(1));
+                let first_chunk = chunks[0];
+                for chunk in &chunks[1..] {
+                    let Some(mut reader) = walk.objects.history_reader() else {
+                        break;
+                    };
+                    reader.set_delta_cache_limit(32 * 1024 * 1024);
+                    spawned_workers = true;
+                    let shared_ref = &shared;
+                    let io = io.clone();
+                    let chunk = *chunk;
+                    handles.push(scope.spawn(move || {
+                        let _guard = crate::fsx::enter_io_scope(io);
+                        let res = run_triplet_chunk(chunk, &mut reader, shared_ref, hash);
+                        (res, crate::store::hotpath_counters())
+                    }));
+                }
+                let mut all = Vec::with_capacity(handles.len() + 1);
+                let remaining_start = 1 + handles.len();
+                all.push(run_triplet_chunk(
+                    first_chunk,
+                    &mut walk.objects,
+                    &shared,
+                    hash,
+                )?);
+                for chunk in &chunks[remaining_start..] {
+                    all.push(run_triplet_chunk(chunk, &mut walk.objects, &shared, hash)?);
+                }
+                for handle in handles {
+                    let (res, counters) = handle.join().map_err(|_| {
+                        crate::Error::UnsupportedCapability("combined history worker failed")
+                    })?;
+                    crate::store::add_scan_work(&counters);
+                    all.push(res?);
+                }
+                Ok(all)
+            });
+            shared.into_cache(&mut self.tree_cache, &mut self.tree_cache_bytes);
+            if spawned_workers {
+                crate::store::count_work(|work| work.patch_worker_pairs += entries.len());
+            }
+            for batch in partials? {
+                for (merge_idx, rows) in batch {
+                    out[merge_idx] = rows;
+                }
+            }
+            return Ok(Some(out));
+        }
+
+        let mut budgets: Vec<usize> = vec![16_000_000; entries.len()];
+        let mut pending: Vec<PendingTriplet> = triplets
+            .into_iter()
+            .map(|(idx, [l, r, res])| (idx, Vec::new(), [Some(l), Some(r), Some(res)]))
+            .collect();
         let mut missing_trees = Vec::new();
         let mut seen_trees = crate::history_filter::IdSet::default();
         while !pending.is_empty() {
@@ -803,100 +1016,24 @@ impl<'a> CombinedHistory<'a> {
             }
 
             let mut next_pending: Vec<PendingTriplet> = Vec::new();
-            let run_parallel = entries.len() >= 16 && pending.len() >= 16 && workers >= 2;
-            if run_parallel {
-                used_workers = true;
-                let cache = &self.tree_cache;
-                let chunk_len = pending.len().div_ceil(workers);
-                let chunks: Vec<&[PendingTriplet]> = pending.chunks(chunk_len).collect();
-                let partials: Vec<
-                    Result<
-                        (Vec<(usize, Vec<CombinedRow>)>, Vec<PendingTriplet>, Vec<(usize, usize)>),
-                        crate::Error,
-                    >,
-                > = std::thread::scope(|scope| {
-                    let mut handles = Vec::with_capacity(chunks.len());
-                    for chunk in chunks {
-                        let budgets_ref = &budgets;
-                        handles.push(scope.spawn(move || {
-                            let mut local_rows: Vec<(usize, Vec<CombinedRow>)> = Vec::new();
-                            let mut local_next: Vec<PendingTriplet> = Vec::new();
-                            let mut spent: Vec<(usize, usize)> = Vec::with_capacity(chunk.len());
-                            for (merge_idx, prefix, ids) in chunk {
-                                let slices: [&[u8]; 3] = ids.map(|slot| match slot {
-                                    Some(id) if !id.is_empty_tree() => {
-                                        cache.get(&id).map_or(&[][..], |v| v.as_slice())
-                                    }
-                                    _ => &[][..],
-                                });
-                                let start_budget = budgets_ref[*merge_idx];
-                                let mut local_budget = start_budget;
-                                let mut rows = Vec::new();
-                                step_three_way_triplet(
-                                    *merge_idx,
-                                    prefix,
-                                    slices,
-                                    hash,
-                                    &mut local_budget,
-                                    &mut rows,
-                                    &mut local_next,
-                                )?;
-                                if !rows.is_empty() {
-                                    local_rows.push((*merge_idx, rows));
-                                }
-                                spent.push((*merge_idx, start_budget - local_budget));
-                            }
-                            Ok((local_rows, local_next, spent))
-                        }));
+            for (merge_idx, prefix, ids) in &pending {
+                let slices: [&[u8]; 3] = ids.map(|slot| match slot {
+                    Some(id) if !id.is_empty_tree() => {
+                        self.tree_cache.get(&id).map_or(&[][..], |v| v.as_slice())
                     }
-                    handles
-                        .into_iter()
-                        .map(|h| {
-                            h.join().map_err(|_| {
-                                crate::Error::UnsupportedCapability(
-                                    "combined history worker failed",
-                                )
-                            })?
-                        })
-                        .collect()
+                    _ => &[][..],
                 });
-                for partial in partials {
-                    let (local_rows, local_next, spent) = partial?;
-                    for (merge_idx, rows) in local_rows {
-                        out[merge_idx].extend(rows);
-                    }
-                    for (merge_idx, used) in spent {
-                        budgets[merge_idx] =
-                            budgets[merge_idx].checked_sub(used).ok_or(crate::Error::GraphLimit {
-                                resource: "history tree entries",
-                                limit: 16_000_000,
-                            })?;
-                    }
-                    next_pending.extend(local_next);
-                }
-            } else {
-                for (merge_idx, prefix, ids) in &pending {
-                    let slices: [&[u8]; 3] = ids.map(|slot| match slot {
-                        Some(id) if !id.is_empty_tree() => {
-                            self.tree_cache.get(&id).map_or(&[][..], |v| v.as_slice())
-                        }
-                        _ => &[][..],
-                    });
-                    step_three_way_triplet(
-                        *merge_idx,
-                        prefix,
-                        slices,
-                        hash,
-                        &mut budgets[*merge_idx],
-                        &mut out[*merge_idx],
-                        &mut next_pending,
-                    )?;
-                }
+                step_three_way_triplet(
+                    *merge_idx,
+                    prefix,
+                    slices,
+                    hash,
+                    &mut budgets[*merge_idx],
+                    &mut out[*merge_idx],
+                    &mut next_pending,
+                )?;
             }
             pending = next_pending;
-        }
-        if used_workers {
-            crate::store::count_work(|work| work.patch_worker_pairs += entries.len());
         }
         for rows in &mut out {
             if rows.len() > 1 {

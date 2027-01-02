@@ -324,8 +324,7 @@ pub(crate) fn simplify_history(
             // relative to its sole remaining parent.
             show = match forward {
                 _ if edges.is_empty() => {
-                    important
-                        || (!paths.is_empty() && !changes.treesame_opt(None, tree, &specs)?)
+                    important || (!paths.is_empty() && !changes.treesame_opt(None, tree, &specs)?)
                 }
                 Some(parent) => !equal.contains(&parent),
                 None => true,
